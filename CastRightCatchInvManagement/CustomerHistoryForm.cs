@@ -1,6 +1,6 @@
 namespace CastRightCatchInvManagement
 {
-    /// <summary>Customer or vendor history: identity plus tabs for description, sales or purchases, and bank transactions.</summary>
+    /// <summary>Customer or vendor history: identity plus tabs for description, sales or purchases, invoices, and bank transactions.</summary>
     internal sealed class CustomerHistoryForm : Form
     {
         /// <summary>Open customer identity and sales/bank history as a modal dialog.</summary>
@@ -149,16 +149,19 @@ namespace CastRightCatchInvManagement
 
             var history = PartyEditForm.BuildHistoryCard(vendor, customer, notesBox);
             var identity = BuildIdentityCard(vendor, customer);
+            var banking = BuildBankingCard(vendor, customer);
 
             var topHost = new Panel
             {
                 Dock = DockStyle.Top,
-                Height = identity.Height + 28,
+                Height = identity.Height + banking.Height + 36,
                 BackColor = Theme.Cream,
                 Padding = new Padding(20, 16, 20, 12)
             };
+            banking.Dock = DockStyle.Bottom;
             identity.Dock = DockStyle.Fill;
             topHost.Controls.Add(identity);
+            topHost.Controls.Add(banking);
 
             var bottomHost = new Panel
             {
@@ -247,6 +250,72 @@ namespace CastRightCatchInvManagement
                 grid.RowStyles.Add(new RowStyle(SizeType.Absolute, 56));
                 grid.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             }
+
+            card.Controls.Add(heading);
+            card.Controls.Add(grid);
+            card.Resize += (_, _) =>
+            {
+                grid.Width = Math.Max(180, card.ClientSize.Width - 28);
+                grid.Height = Math.Max(40, card.ClientSize.Height - 52);
+            };
+            return card;
+        }
+
+        /// <summary>Routing, last-4, and named bank accounts used later when matching payments.</summary>
+        private static CardPanel BuildBankingCard(bool vendor, Dictionary<string, string> record)
+        {
+            string table = vendor ? DataFiles.Vendors : DataFiles.Customers;
+            var card = new CardPanel
+            {
+                Height = 148,
+                Padding = new Padding(12, 10, 12, 10)
+            };
+            var heading = new Label
+            {
+                Text = "Banking",
+                Font = Theme.SectionTitle,
+                ForeColor = Theme.Navy,
+                AutoSize = true,
+                Location = new Point(20, 10)
+            };
+            var grid = new TableLayoutPanel
+            {
+                ColumnCount = 4,
+                RowCount = 2,
+                Location = new Point(12, 40),
+                Dock = DockStyle.None
+            };
+            for (int i = 0; i < 4; i++)
+                grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 25f));
+            grid.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
+            grid.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
+
+            bool showRouting = !DataAccess.IsColumnHidden(table, DataFiles.RoutingNumber);
+            bool showAccount = !DataAccess.IsColumnHidden(table, DataFiles.AccountNumber);
+            int col = 0;
+            if (showRouting)
+            {
+                PutReadout(grid, col, 0, "ROUTING NUMBER", DataFiles.GetRecord(record, DataFiles.RoutingNumber));
+                col++;
+            }
+
+            if (showAccount)
+            {
+                PutReadout(
+                    grid,
+                    col,
+                    0,
+                    "ACCOUNT NUMBER",
+                    DataFiles.MaskAccountNumber(DataFiles.GetRecord(record, DataFiles.AccountNumber)));
+            }
+
+            PutReadout(
+                grid,
+                0,
+                1,
+                "BANK ACCOUNTS",
+                DataFiles.PartyBankAccountDisplay(record),
+                colSpan: 4);
 
             card.Controls.Add(heading);
             card.Controls.Add(grid);

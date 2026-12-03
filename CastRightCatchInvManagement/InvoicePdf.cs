@@ -120,10 +120,13 @@ namespace CastRightCatchInvManagement
             UpdateTotals();
         }
 
-        /// <summary>Pick an invoice PDF, detect incoming vs outgoing, and fill this form.</summary>
-        public static void OpenImport()
+        /// <summary>Pick an invoice PDF and send incoming files to New Purchase, outgoing files here.</summary>
+        public static void OpenImport() =>
+            PurchaseInvoiceImport.RoutePicked(Form.ActiveForm);
+
+        /// <summary>Queue an issued-invoice PDF on Create Invoice after the user already confirmed it.</summary>
+        internal static void QueueImport(PurchaseInvoiceDraft draft)
         {
-            // View-only accounts cannot write invoice rows.
             if (!DataAccess.CanMutate(DataFiles.Invoices))
             {
                 MessageBox.Show(
@@ -133,26 +136,6 @@ namespace CastRightCatchInvManagement
                     MessageBoxIcon.Information);
                 return;
             }
-
-            // Cancel leaves this page unopened.
-            if (!PurchaseInvoiceImport.TryPick(Form.ActiveForm, out string fileName, out byte[] bytes))
-                return;
-
-            PurchaseInvoiceDraft draft;
-            try
-            {
-                draft = PurchaseInvoiceImport.Read(bytes, fileName);
-            }
-            // Unreadable files should not open Create Invoice with a half-parsed draft.
-            catch (Exception ex)
-            {
-                MessageBox.Show(ex.Message, "Import Invoice PDF", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                return;
-            }
-
-            // Scans and unreadable PDFs still ask before attaching a blank draft.
-            if (!ConfirmImport(draft))
-                return;
 
             PendingEdit = null;
             PendingImport = draft;
@@ -444,12 +427,12 @@ namespace CastRightCatchInvManagement
                 DrawHeader(e.Graphics, "PO #", slots.Po);
                 DrawHeader(e.Graphics, "PRODUCT", slots.Product);
                 DrawHeader(e.Graphics, "LOT #", slots.Lot);
-                DrawHeader(e.Graphics, "ORD", slots.Ordered);
-                DrawHeader(e.Graphics, "SHIP", slots.Shipped);
+                DrawHeader(e.Graphics, "ORD", slots.Ordered, right: true);
+                DrawHeader(e.Graphics, "SHIP", slots.Shipped, right: true);
                 DrawHeader(e.Graphics, "DESCRIPTION", slots.Description);
-                DrawHeader(e.Graphics, "WEIGHT", slots.Weight);
-                DrawHeader(e.Graphics, "PRICE", slots.Price);
-                DrawHeader(e.Graphics, "AMOUNT", slots.Amount);
+                DrawHeader(e.Graphics, "WEIGHT", slots.Weight, right: true);
+                DrawHeader(e.Graphics, "PRICE", slots.Price, right: true);
+                DrawHeader(e.Graphics, "AMOUNT", slots.Amount, right: true);
             };
 
             _lineHost = new Panel
@@ -501,9 +484,9 @@ namespace CastRightCatchInvManagement
 
             _totalWeight = TotalLabel(card, "TOTAL WEIGHT", 20, 16);
             _subTotal = TotalLabel(card, "SUB TOTAL", 160, 16);
-            _discount = AddField(card, "DISCOUNT", 300, 16, 90);
-            _freight = AddField(card, "FREIGHT", 404, 16, 90);
-            _tax = AddTaxField(card, 508, 16, 90);
+            _discount = AddField(card, "DISCOUNT", 300, 16, 120);
+            _freight = AddField(card, "FREIGHT", 434, 16, 120);
+            _tax = AddTaxField(card, 568, 16, 140);
             _invoiceTotal = TotalLabel(card, "INVOICE TOTAL", 20, 64);
             _freightCo = AddCombo(card, "FREIGHT CO", 300, 64, 200);
             _invoiceTotal.Font = Theme.SectionTitle;
@@ -636,15 +619,16 @@ namespace CastRightCatchInvManagement
         }
 
         /// <summary>Paint a navy column caption into a line-header slot.</summary>
-        private static void DrawHeader(Graphics g, string text, Rectangle slot)
+        private static void DrawHeader(Graphics g, string text, Rectangle slot, bool right = false)
         {
+            var align = right ? TextFormatFlags.Right : TextFormatFlags.Left;
             TextRenderer.DrawText(
                 g,
                 text,
                 Theme.Caption,
                 new Rectangle(slot.X, 0, slot.Width, 28),
                 Theme.HeaderText,
-                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                align | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
         }
 
         /// <summary>Reload customer/vendor combo, freight, and SO/PO suggestions.</summary>
@@ -688,7 +672,6 @@ namespace CastRightCatchInvManagement
             if (_freightCo != null)
                 VendorChoice.Fill(_freightCo);
             _orderHits = DataFiles.SalesOrderSuggestHits();
-            _orderHits.AddRange(DataFiles.PurchaseOrderSuggestHits());
             RefreshPoSuggestions();
         }
 
@@ -1007,15 +990,13 @@ namespace CastRightCatchInvManagement
         private void ApplyOrderHit(LookupSuggest.Hit hit)
         {
             _soNo.Text = hit.Code;
-            // PO pick switches this form to a received (vendor) invoice and fills purchase lines.
+            // Purchase orders are not invoices; vendor PDFs import on New Purchase.
             if (hit.Extra.Equals("PO", StringComparison.OrdinalIgnoreCase))
-                FillFromPurchaseOrder(hit.Code);
-            // SO pick fills an issued (customer) invoice from that sales order.
-            else
-                FillFromSalesOrder(hit.Code);
+                return;
+            FillFromSalesOrder(hit.Code);
         }
 
-        /// <summary>When SO/PO leaves focus, fill from a unique known sales order or purchase PO.</summary>
+        /// <summary>When SO / PO leaves focus, fill from a unique known sales order.</summary>
         private void TryFillTypedOrder()
         {
             // A fill already in flight would race this leave-handler.
@@ -1031,15 +1012,8 @@ namespace CastRightCatchInvManagement
                 return;
 
             bool so = KnownOrder(key, purchase: false);
-            bool po = KnownOrder(key, purchase: true);
-            // Ambiguous numbers wait for an explicit suggestion pick.
-            if (so && po)
-                return;
-            // Unique PO pick switches to received and fills purchase lines.
-            if (po)
-                FillFromPurchaseOrder(key);
-            // Unique SO pick fills an issued invoice from that sales order.
-            else if (so)
+            // Purchase orders are not invoices; only a sales order fills this form.
+            if (so)
                 FillFromSalesOrder(key);
         }
 
@@ -1510,7 +1484,25 @@ namespace CastRightCatchInvManagement
                 _save.Text = editing ? "Save Invoice" : "Create Invoice";
             if (_another != null)
                 _another.Visible = !editing;
+            LockInvoiceNumber(editing);
             RefreshHeading();
+        }
+
+        /// <summary>Invoice # is the row key; freeze it on edit the same way Due Date and totals are computed.</summary>
+        private void LockInvoiceNumber(bool locked)
+        {
+            if (_invoiceNo == null)
+                return;
+            if (locked)
+            {
+                Theme.StyleComputedField(_invoiceNo);
+                return;
+            }
+
+            Theme.StyleField(_invoiceNo);
+            _invoiceNo.ReadOnly = false;
+            _invoiceNo.TabStop = true;
+            _invoiceNo.Cursor = Cursors.IBeam;
         }
 
         /// <summary>Update the page title for issued vs received and new vs edit.</summary>
@@ -1549,7 +1541,7 @@ namespace CastRightCatchInvManagement
             {
                 _linesHint.Text = received
                     ? "Lines come from the vendor purchase PO. We are the receiving company; the vendor is the issuer. Type a different SO # to switch back to a customer invoice."
-                    : "Type a sales order or purchase PO. Suggestions show the number, party, and item count. Picking a purchase PO switches this to a received invoice.";
+                    : "Type a sales order. Suggestions show the number, customer, and item count. Incoming vendor invoices import on New Purchase.";
             }
         }
 
@@ -1650,7 +1642,7 @@ namespace CastRightCatchInvManagement
         {
             string code = DataFiles.GetRecordAny(record, "Customer Code", "Cust ID");
             string name = DataFiles.GetRecordAny(record, "Customer", "Customer Name");
-            string terms = DataFiles.GetRecordAny(record, "Terms");
+            string terms = DataFiles.GetRecordAny(record, DataFiles.PaymentTermColumn, "Terms");
             string so = DataFiles.GetRecordAny(record, "SO #", "SO NO", "SO Number");
             string contact = "";
 
@@ -1741,7 +1733,9 @@ namespace CastRightCatchInvManagement
             var issuer = CurrentIssuer();
             return new InvoiceDraft
             {
-                InvoiceNumber = _invoiceNo.Text.Trim(),
+                InvoiceNumber = _editing && _editInvoice.Length > 0
+                    ? _editInvoice
+                    : _invoiceNo.Text.Trim(),
                 InvoiceDate = _invoiceDate.Value.Date,
                 SoNumber = _received ? "" : _soNo.Text.Trim(),
                 PoNumber = _received ? _soNo.Text.Trim() : FirstLinePo(),
@@ -1907,58 +1901,76 @@ namespace CastRightCatchInvManagement
             if (po.Length == 0)
                 po = DataFiles.NextPurchasePo();
 
-            // Do not duplicate a purchase that already exists for this PO.
-            if (DataFiles.FindPurchasesByPo(po).Count == 0)
+            var written = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var line in draft.Lines)
             {
-                foreach (var line in draft.Lines)
+                string item = line.ProductId.Trim();
+                // Blank product rows are placeholders, not purchase lines.
+                if (item.Length == 0 && line.Description.Trim().Length == 0)
+                    continue;
+                string linePo = line.PoNumber.Trim().Length > 0 ? line.PoNumber.Trim() : po;
+                // Do not duplicate a purchase that already exists for this PO.
+                if (DataFiles.FindPurchasesByPo(linePo).Count > 0)
+                    continue;
+                decimal lbs = InvoiceLineRow.ParseNumber(line.Weight);
+                decimal price = InvoiceLineRow.ParseNumber(line.Price);
+                decimal total = line.Amount != 0 ? line.Amount : lbs * price;
+                var values = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
                 {
-                    string item = line.ProductId.Trim();
-                    // Blank product rows are placeholders, not purchase lines.
-                    if (item.Length == 0 && line.Description.Trim().Length == 0)
-                        continue;
-                    decimal lbs = InvoiceLineRow.ParseNumber(line.Weight);
-                    decimal price = InvoiceLineRow.ParseNumber(line.Price);
-                    decimal total = line.Amount != 0 ? line.Amount : lbs * price;
-                    var values = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
-                    {
-                        ["PO #"] = po,
-                        ["Vendor Code"] = draft.VendorCode,
-                        ["Vendor"] = draft.VendorName,
-                        ["Item Code"] = item,
-                        ["Description"] = line.Description,
-                        ["CS"] = line.Ordered,
-                        ["Volume"] = line.Weight,
-                        ["Price Paid / LB"] = line.Price,
-                        ["Total Cost"] = total == 0 ? "" : total.ToString("0.00", CultureInfo.InvariantCulture),
-                        ["Agreement Date"] = CsvIO.Date(draft.InvoiceDate),
+                    ["PO #"] = linePo,
+                    ["Vendor Code"] = draft.VendorCode,
+                    ["Vendor"] = draft.VendorName,
+                    ["Item Code"] = item,
+                    ["Description"] = line.Description,
+                    ["COO"] = line.Coo,
+                    ["Pack Size"] = line.PackSize,
+                    ["CS"] = line.Ordered,
+                    ["Volume"] = line.Weight,
+                    ["Price Paid / LB"] = line.Price,
+                    ["Total Cost"] = total == 0 ? "" : total.ToString("0.00", CultureInfo.InvariantCulture),
+                    ["Agreement Date"] = CsvIO.Date(draft.InvoiceDate),
 
-                        ["Ship Date"] = CsvIO.Date(draft.ShipDate),
-                        ["Status"] = "Pending"
-                    };
-                    var inserted = DataFiles.MutateInsert(DataFiles.PurchaseSales, values);
-                    // Stop the rest of the PO if one line cannot be stored.
-                    if (!inserted.Ok)
-                        throw new InvalidOperationException(inserted.Message);
+                    ["Ship Date"] = CsvIO.Date(draft.ShipDate),
+                    ["Status"] = "Pending"
+                };
+                var inserted = DataFiles.MutateInsert(DataFiles.PurchaseSales, values);
+                // Stop the rest of the PO if one line cannot be stored.
+                if (!inserted.Ok)
+                    throw new InvalidOperationException(inserted.Message);
+                written.Add(linePo);
+            }
+
+            foreach (string savedPo in written)
+            {
+                try
+                {
+                    PurchaseDocument.SaveFromPo(savedPo);
+                }
+                // Keep the invoice even if the purchase PDF cannot be written.
+                catch
+                {
+                }
+
+                // Attach the imported vendor PDF to this PO when one was picked.
+                if (_importPdf is { Length: > 0 })
+                {
+                    try
+                    {
+                        PurchaseInvoiceImport.AttachToPo(savedPo, _importName, _importPdf);
+                    }
+                    // Source PDF is already stored on the invoice; a second copy is optional.
+                    catch
+                    {
+                    }
                 }
             }
 
-            try
-            {
-                PurchaseDocument.SaveFromPo(po);
-            }
-            // Keep the invoice even if the purchase PDF cannot be written.
-            catch
-            {
-            }
-
-            // Attach the imported vendor PDF to this PO when one was picked.
-            if (_importPdf is { Length: > 0 })
+            if (_importPdf is { Length: > 0 } && written.Count == 0)
             {
                 try
                 {
                     PurchaseInvoiceImport.AttachToPo(po, _importName, _importPdf);
                 }
-                // Source PDF is already stored on the invoice; a second copy is optional.
                 catch
                 {
                 }
@@ -1969,56 +1981,40 @@ namespace CastRightCatchInvManagement
                 draft.PoNumber = po;
         }
 
-        /// <summary>Pick an invoice PDF on this page and fill the draft after confirmation.</summary>
+        /// <summary>Pick an invoice PDF on this page; incoming files open New Purchase instead.</summary>
         private void ImportPdf()
         {
-            // Cancel leaves the current draft unchanged.
-            if (!PurchaseInvoiceImport.TryPick(this, out string fileName, out byte[] bytes))
+            var draft = PurchaseInvoiceImport.TryLoadPicked(this);
+            if (draft == null)
                 return;
 
-            PurchaseInvoiceDraft draft;
-            try
-            {
-                draft = PurchaseInvoiceImport.Read(bytes, fileName);
-            }
-            // Unreadable files should not wipe the draft already on this page.
-            catch (Exception ex)
-            {
-                ToastAlert.Error(this, ex.Message);
+            bool? incoming = PurchaseInvoiceImport.AskIncoming(this, draft);
+            if (incoming == null)
                 return;
-            }
+            if (!PurchaseInvoiceImport.ConfirmBlank(this, draft, incoming.Value))
+                return;
 
-            // Scans and unreadable PDFs still ask before attaching a blank draft.
-            if (!ConfirmImport(draft))
+            // Vendor invoices are purchase orders, not invoices we issued.
+            if (incoming.Value)
+            {
+                AddPurchase.QueueImport(draft);
                 return;
+            }
 
             ApplyImport(draft);
         }
 
-        /// <summary>Fill Create Invoice from a parsed PDF, asking incoming vs outgoing when detection is unsure.</summary>
+        /// <summary>Fill Create Invoice from an issued (outgoing) PDF.</summary>
         private void ApplyImport(PurchaseInvoiceDraft draft)
         {
-            bool incoming;
-            // Parser already decided incoming vs issued; trust that unless it was unsure.
-            if (draft.Incoming is bool known)
+            // Incoming vendor invoices belong on New Purchase.
+            if (draft.Incoming == true)
             {
-                incoming = known;
-            }
-            // Parser was unsure: ask incoming vs issued before filling.
-            else
-            {
-                var ask = MessageBox.Show(
-                    "Could not tell if this is a vendor invoice we received, or an invoice we issued.\n\nYes = incoming (we received it).\nNo = outgoing (we issued it).",
-                    "Import Invoice PDF",
-                    MessageBoxButtons.YesNoCancel,
-                    MessageBoxIcon.Question);
-                // Cancel leaves the current draft unchanged.
-                if (ask == DialogResult.Cancel)
-                    return;
-                incoming = ask == DialogResult.Yes;
+                AddPurchase.QueueImport(draft);
+                return;
             }
 
-            ResetDraft(received: incoming);
+            ResetDraft(received: false);
             _importPdf = draft.Pdf;
             _importName = draft.FileName;
 
@@ -2037,35 +2033,23 @@ namespace CastRightCatchInvManagement
             // Parsed terms only overwrite when the PDF named them.
             if (draft.Terms.Length > 0)
                 _terms.Text = draft.Terms;
+            // Ship via / collect from the PDF when the form is still blank.
+            if (draft.ShipVia.Length > 0 && string.IsNullOrWhiteSpace(_shipVia.Text))
+                _shipVia.Text = draft.ShipVia;
 
-            // Incoming PDFs are vendor invoices we received.
-            if (incoming)
-            {
-                FillVendor(draft.VendorCode, draft.VendorName, draft.Terms, draft.ShipDate);
-                // Incoming PDFs put the vendor PO in the header PO box.
-                if (draft.Po.Length > 0)
-                    _soNo.Text = draft.Po;
-                // Combo Text is needed when the vendor is not in the lookup list.
-                if (draft.VendorName.Length > 0 && string.IsNullOrWhiteSpace(_customer.Text))
-                    _customer.Text = draft.VendorName;
-            }
-            // Outgoing PDFs are invoices we issued to a customer.
-            else
-            {
-                FillCustomer(draft.CustomerCode, draft.CustomerName, draft.Terms, "", draft.ShipTo);
-                // Combo Text is needed when the customer is not in the lookup list.
-                if (draft.CustomerName.Length > 0)
-                    _customer.Text = draft.CustomerName;
-                // Outgoing PDFs put the sales-order number in the header SO box.
-                if (draft.SoNumber.Length > 0)
-                    _soNo.Text = draft.SoNumber;
-                // Parsed Sold To only overwrites when the PDF had an address block.
-                if (draft.SoldTo.Length > 0)
-                    _soldTo.Text = draft.SoldTo;
-                // Parsed Ship To only overwrites when the PDF had an address block.
-                if (draft.ShipTo.Length > 0)
-                    _shipTo.Text = draft.ShipTo;
-            }
+            FillCustomer(draft.CustomerCode, draft.CustomerName, draft.Terms, "", draft.ShipTo);
+            // Combo Text is needed when the customer is not in the lookup list.
+            if (draft.CustomerName.Length > 0)
+                _customer.Text = draft.CustomerName;
+            // Outgoing PDFs put the sales-order number in the header SO box.
+            if (draft.SoNumber.Length > 0)
+                _soNo.Text = draft.SoNumber;
+            // Parsed Sold To only overwrites when the PDF had an address block.
+            if (draft.SoldTo.Length > 0)
+                _soldTo.Text = draft.SoldTo;
+            // Parsed Ship To only overwrites when the PDF had an address block.
+            if (draft.ShipTo.Length > 0)
+                _shipTo.Text = draft.ShipTo;
 
             foreach (var row in _lines.ToList())
             {
@@ -2074,7 +2058,7 @@ namespace CastRightCatchInvManagement
             }
 
             _lines.Clear();
-            string po = incoming ? draft.Po : (draft.Po.Length > 0 ? draft.Po : "");
+            string po = draft.Po.Length > 0 ? draft.Po : "";
             foreach (var line in draft.Lines)
             {
                 decimal lbs = InvoiceLineRow.ParseNumber(line.Volume);
@@ -2082,9 +2066,12 @@ namespace CastRightCatchInvManagement
                 AddLine(lockPrevious: false);
                 _lines[^1].FillFromLine(new InvoiceLine
                 {
-                    PoNumber = po,
+                    PoNumber = line.PoNumber.Length > 0 ? line.PoNumber : po,
                     ProductId = line.ItemCode,
+                    LotNumber = line.LotNumber,
                     Description = line.Description,
+                    Coo = line.Coo,
+                    PackSize = line.PackSize,
                     Ordered = line.Cases,
                     Shipped = line.Cases,
                     Weight = line.Volume,
@@ -2105,35 +2092,8 @@ namespace CastRightCatchInvManagement
                 return;
             }
 
-            ToastAlert.Success(
-                this,
-                incoming
-                    ? "Incoming vendor invoice loaded. Review, then Create Invoice. A purchase PDF will be stored with it."
-                    : "Outgoing invoice loaded. Review, then Create Invoice.");
-        }
-
-        /// <summary>Ask before attaching an unreadable or scan-only PDF as a blank draft.</summary>
-        private static bool ConfirmImport(PurchaseInvoiceDraft draft)
-        {
-            // Parse errors still offer to attach the file as a blank draft.
-            if (draft.Error is { Length: > 0 })
-            {
-                return MessageBox.Show(
-                    "Could not read that PDF (" + draft.Error + ").\n\nAttach it and fill Create Invoice by hand?",
-                    "Import Invoice PDF",
-                    MessageBoxButtons.YesNo,
-                    MessageBoxIcon.Warning) == DialogResult.Yes;
-            }
-
-            // Readable text can fill the form without asking.
-            if (draft.HasText)
-                return true;
-
-            return MessageBox.Show(
-                "This PDF has no readable text (it may be a scan).\n\nAttach it and fill Create Invoice by hand?",
-                "Import Invoice PDF",
-                MessageBoxButtons.YesNo,
-                MessageBoxIcon.Warning) == DialogResult.Yes;
+            PurchaseInvoiceImport.WarnIfTotalsMismatch(this, draft);
+            ToastAlert.Success(this, "Outgoing invoice loaded. Review, then Create Invoice.");
         }
 
         /// <summary>Fill Freight Co from the source row when the combo is still empty.</summary>

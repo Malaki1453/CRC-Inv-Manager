@@ -56,10 +56,10 @@ namespace CastRightCatchInvManagement
             _lot = MakeBox();
             _description = MakeBox();
             _coo = MakeBox();
-            _unitSize = MakeBox();
-            _cases = MakeBox();
-            _volume = MakeBox();
-            _price = MakeBox();
+            _unitSize = MakeQtyBox();
+            _cases = MakeQtyBox();
+            _volume = MakeQtyBox();
+            _price = MakeQtyBox();
             MoneyFormat.BindInput(_price);
             _amount = MakeTotal();
 
@@ -303,7 +303,7 @@ namespace CastRightCatchInvManagement
                 Cases = _cases.Text.Trim(),
                 Volume = _volume.Text.Trim(),
                 Price = MoneyFormat.Store(_price.Text),
-                Amount = MoneyFormat.Store(_amount.Text)
+                Amount = MoneyFormat.Store(ComputedAmount())
             };
         }
 
@@ -412,9 +412,14 @@ namespace CastRightCatchInvManagement
         /// <summary>Amount is volume times sell price plus header per-lb costs.</summary>
         private void RecalcAmount()
         {
+            _amount.Text = MoneyFormat.Compact(ComputedAmount());
+        }
+
+        /// <summary>Exact line total used for save; the label may show 1.23m instead of every zero.</summary>
+        private decimal ComputedAmount()
+        {
             decimal perLb = ParseNumber(_price.Text) + _overhead + _freight + _other;
-            decimal amount = ParseNumber(_volume.Text) * perLb;
-            _amount.Text = MoneyFormat.Display(amount);
+            return ParseNumber(_volume.Text) * perLb;
         }
 
         /// <summary>Place editors in the shared sales-order line column slots.</summary>
@@ -455,17 +460,25 @@ namespace CastRightCatchInvManagement
             return box;
         }
 
+        /// <summary>Qty and money editor; right-aligned so cents stay visible in a tight column.</summary>
+        private static TextBox MakeQtyBox()
+        {
+            var box = MakeBox();
+            box.TextAlign = HorizontalAlignment.Right;
+            return box;
+        }
+
         /// <summary>Read-only amount cell styled like a grid total.</summary>
         private static Label MakeTotal()
         {
             return new Label
             {
                 AutoSize = false,
-                TextAlign = ContentAlignment.MiddleLeft,
+                TextAlign = ContentAlignment.MiddleRight,
                 Font = Theme.Body,
                 ForeColor = Theme.Ink,
                 BackColor = Theme.GridAlt,
-                Padding = new Padding(6, 0, 4, 0)
+                Padding = new Padding(4, 0, 8, 0)
             };
         }
 
@@ -580,15 +593,15 @@ namespace CastRightCatchInvManagement
             int h = 26;
             int gap = 6;
             int remove = 28;
-            int inner = Math.Max(520, width - pad * 2 - remove - gap);
+            int inner = Math.Max(600, width - pad * 2 - remove - gap);
             int item = 88;
             int lot = 88;
             int coo = 48;
             int pack = 52;
-            int cs = 44;
-            int vol = 64;
-            int price = 68;
-            int amount = 72;
+            int cs = 48;
+            int vol = 76;
+            int price = 88;
+            int amount = 118;
             int used = item + lot + coo + pack + cs + vol + price + amount + gap * 8;
             int desc = Math.Max(80, inner - used);
 

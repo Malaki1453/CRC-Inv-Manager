@@ -48,10 +48,10 @@ namespace CastRightCatchInvManagement
             _description = MakeBox();
             _coo = MakeBox();
             _expiration = MakeDate();
-            _packSize = MakeBox();
-            _cs = MakeBox();
-            _volume = MakeBox();
-            _price = MakeBox();
+            _packSize = MakeQtyBox();
+            _cs = MakeQtyBox();
+            _volume = MakeQtyBox();
+            _price = MakeQtyBox();
             MoneyFormat.BindInput(_price);
             _totalPerLb = MakeTotal();
             _total = MakeTotal();
@@ -235,8 +235,8 @@ namespace CastRightCatchInvManagement
                 Volume = _volume.Text.Trim(),
                 Price = MoneyFormat.Store(_price.Text),
                 ExpirationDate = StoredExpiration(),
-                TotalPerLb = MoneyFormat.Store(_totalPerLb.Text),
-                TotalCost = MoneyFormat.Store(_total.Text)
+                TotalPerLb = MoneyFormat.Store(ComputedPerLb()),
+                TotalCost = MoneyFormat.Store(ComputedTotal())
             };
         }
 
@@ -308,11 +308,17 @@ namespace CastRightCatchInvManagement
         /// <summary>Total / LB is price plus header costs; Total is that rate times volume.</summary>
         private void RecalcCost()
         {
-            decimal perLb = ParseNumber(_price.Text) + _overhead + _freight + _forwarder + _other;
-            decimal lbs = ParseNumber(_volume.Text);
+            decimal perLb = ComputedPerLb();
             _totalPerLb.Text = MoneyFormat.Plain(perLb);
-            _total.Text = MoneyFormat.Display(perLb * lbs);
+            _total.Text = MoneyFormat.Compact(ComputedTotal());
         }
+
+        private decimal ComputedPerLb() =>
+            ParseNumber(_price.Text) + _overhead + _freight + _forwarder + _other;
+
+        /// <summary>Exact line total used for save; the label may show 1.23m instead of every zero.</summary>
+        private decimal ComputedTotal() =>
+            ComputedPerLb() * ParseNumber(_volume.Text);
 
         /// <summary>Place editors in the shared purchase-line column slots.</summary>
         private void LayoutFields()
@@ -352,6 +358,14 @@ namespace CastRightCatchInvManagement
             return box;
         }
 
+        /// <summary>Qty and money editor; right-aligned so cents stay visible in a tight column.</summary>
+        private static TextBox MakeQtyBox()
+        {
+            var box = MakeBox();
+            box.TextAlign = HorizontalAlignment.Right;
+            return box;
+        }
+
         /// <summary>Line expiration date, typed MM/DD/YY like the other inventory dates.</summary>
         private static NumericDateBox MakeDate()
         {
@@ -383,11 +397,11 @@ namespace CastRightCatchInvManagement
             return new Label
             {
                 AutoSize = false,
-                TextAlign = ContentAlignment.MiddleLeft,
+                TextAlign = ContentAlignment.MiddleRight,
                 Font = Theme.Body,
                 ForeColor = Theme.Ink,
                 BackColor = Theme.GridAlt,
-                Padding = new Padding(6, 0, 4, 0)
+                Padding = new Padding(4, 0, 8, 0)
             };
         }
 
@@ -425,16 +439,16 @@ namespace CastRightCatchInvManagement
             int h = 26;
             int gap = 6;
             int remove = 28;
-            int inner = Math.Max(520, width - pad * 2 - remove - gap);
+            int inner = Math.Max(640, width - pad * 2 - remove - gap);
             int item = 90;
             int coo = 48;
             int exp = 88;
             int pack = 52;
-            int cs = 40;
-            int vol = 64;
-            int price = 68;
-            int totLb = 68;
-            int total = 74;
+            int cs = 48;
+            int vol = 76;
+            int price = 88;
+            int totLb = 88;
+            int total = 118;
             int used = item + coo + exp + pack + cs + vol + price + totLb + total + gap * 9;
             int desc = Math.Max(72, inner - used);
 
@@ -471,11 +485,13 @@ namespace CastRightCatchInvManagement
     /// <summary>One product line as saved on a purchase order.</summary>
     internal sealed class PurchaseLine
     {
+        public string PoNumber { get; set; } = "";
         public string ItemCode { get; set; } = "";
         public string Description { get; set; } = "";
         public string Coo { get; set; } = "";
         public string ExpirationDate { get; set; } = "";
         public string PackSize { get; set; } = "";
+        public string LotNumber { get; set; } = "";
         public string Cases { get; set; } = "";
         public string Volume { get; set; } = "";
         public string Price { get; set; } = "";

@@ -16,8 +16,10 @@ namespace CastRightCatchInvManagement
         private TextBox _billing = null!;
         private WarehouseListEditor _warehouses = null!;
         private CardPanel _addressCard = null!;
+        private CardPanel _bankingCard = null!;
         private TextBox _routing = null!;
         private TextBox _account = null!;
+        private PartyBankAccountEditor _bankAccounts = null!;
         private TextBox _notes = null!;
         private Button _save = null!;
         private Button _another = null!;
@@ -217,12 +219,12 @@ namespace CastRightCatchInvManagement
             _addressCard.Height = Math.Max(220, _warehouses.Bottom + 16);
         }
 
-        /// <summary>Routing and account numbers, same as the customer edit dialog.</summary>
+        /// <summary>Routing, account number, and named accounts used later when matching payments.</summary>
         private CardPanel BuildBanking()
         {
-            var card = Card("Banking", 110);
-            _routing = AddField(card, "ROUTING NUMBER", 20, 48, 280);
-            _account = AddField(card, "ACCOUNT NUMBER", 320, 48, 280);
+            _bankingCard = Card("Banking", 200);
+            _routing = AddField(_bankingCard, "ROUTING NUMBER", 20, 48, 280);
+            _account = AddField(_bankingCard, "ACCOUNT NUMBER", 320, 48, 280);
             _routing.PlaceholderText = "9-digit routing number";
             _account.PlaceholderText = "Full account number — only last 4 is shown after save";
             _account.GotFocus += (_, _) =>
@@ -230,7 +232,39 @@ namespace CastRightCatchInvManagement
                 if (_account.Text.Contains('•'))
                     _account.SelectAll();
             };
-            return card;
+            var accountsLabel = new Label
+            {
+                Text = "BANK ACCOUNTS",
+                Location = new Point(20, 108)
+            };
+            Theme.StyleFieldLabel(accountsLabel);
+            var hint = new Label
+            {
+                Text = "Names as they appear on statements. Receive Payment lists matching names first.",
+                Font = Theme.Small,
+                ForeColor = Theme.Muted,
+                Location = new Point(140, 108),
+                AutoSize = true
+            };
+            _bankAccounts = new PartyBankAccountEditor
+            {
+                Location = new Point(20, 128),
+                Width = 820
+            };
+            _bankAccounts.Changed += (_, _) => FitBankingCard();
+            _bankingCard.Controls.Add(accountsLabel);
+            _bankingCard.Controls.Add(hint);
+            _bankingCard.Controls.Add(_bankAccounts);
+            FitBankingCard();
+            return _bankingCard;
+        }
+
+        /// <summary>Grow the banking card so every account-name row stays visible.</summary>
+        private void FitBankingCard()
+        {
+            if (_bankingCard == null || _bankAccounts == null)
+                return;
+            _bankingCard.Height = Math.Max(200, _bankAccounts.Bottom + 16);
         }
 
         /// <summary>Free-form notes stored on Description and Notes.</summary>
@@ -267,6 +301,7 @@ namespace CastRightCatchInvManagement
             _warehouses.Set(Array.Empty<DataFiles.CustomerWarehouse>());
             _routing.Text = "";
             _account.Text = "";
+            _bankAccounts.Set(Array.Empty<string>());
             _notes.Text = "";
         }
 
@@ -298,6 +333,7 @@ namespace CastRightCatchInvManagement
             _routing.Text = DataFiles.GetRecord(record, DataFiles.RoutingNumber);
             _storedAccount = DataFiles.DigitsOnly(DataFiles.GetRecord(record, DataFiles.AccountNumber));
             _account.Text = DataFiles.MaskAccountNumber(_storedAccount);
+            _bankAccounts.Set(DataFiles.PartyBankAccounts(record));
         }
 
         /// <summary>Fill current balance from open invoices on a worker so the page stays responsive.</summary>
@@ -399,7 +435,8 @@ namespace CastRightCatchInvManagement
                 ["Notes"] = _notes.Text.Trim(),
                 ["Description"] = _notes.Text.Trim(),
                 [DataFiles.RoutingNumber] = DataFiles.DigitsOnly(_routing.Text),
-                [DataFiles.AccountNumber] = DataFiles.ResolveAccountNumber(_account.Text, _storedAccount)
+                [DataFiles.AccountNumber] = DataFiles.ResolveAccountNumber(_account.Text, _storedAccount),
+                [DataFiles.BankAccountsColumn] = DataFiles.FormatPartyBankAccounts(_bankAccounts.Collect())
             };
             DataFiles.ApplyCustomerCurrentBalance(fields, code, name, _company.Text.Trim());
 

@@ -13,6 +13,8 @@ namespace CastRightCatchInvManagement
         private TextBox _balance = null!;
         private TextBox _routing = null!;
         private TextBox _account = null!;
+        private PartyBankAccountEditor _bankAccounts = null!;
+        private CardPanel _bankingCard = null!;
         private TextBox _notes = null!;
         private Button _save = null!;
         private Button _another = null!;
@@ -148,9 +150,9 @@ namespace CastRightCatchInvManagement
             _balance.PlaceholderText = "From lots and bank";
             Theme.StyleComputedField(_balance);
 
-            var banking = Card("Banking", 110);
-            _routing = AddField(banking, "ROUTING NUMBER", 20, 48, 280);
-            _account = AddField(banking, "ACCOUNT NUMBER", 320, 48, 280);
+            _bankingCard = Card("Banking", 200);
+            _routing = AddField(_bankingCard, "ROUTING NUMBER", 20, 48, 280);
+            _account = AddField(_bankingCard, "ACCOUNT NUMBER", 320, 48, 280);
             _routing.PlaceholderText = "9-digit routing number";
             _account.PlaceholderText = "Full account number — only last 4 is shown after save";
             _account.GotFocus += (_, _) =>
@@ -158,6 +160,30 @@ namespace CastRightCatchInvManagement
                 if (_account.Text.Contains('•'))
                     _account.SelectAll();
             };
+            var accountsLabel = new Label
+            {
+                Text = "BANK ACCOUNTS",
+                Location = new Point(20, 108)
+            };
+            Theme.StyleFieldLabel(accountsLabel);
+            var hint = new Label
+            {
+                Text = "Names as they appear on statements. Receive Payment lists matching names first.",
+                Font = Theme.Small,
+                ForeColor = Theme.Muted,
+                Location = new Point(140, 108),
+                AutoSize = true
+            };
+            _bankAccounts = new PartyBankAccountEditor
+            {
+                Location = new Point(20, 128),
+                Width = 820
+            };
+            _bankAccounts.Changed += (_, _) => FitBankingCard();
+            _bankingCard.Controls.Add(accountsLabel);
+            _bankingCard.Controls.Add(hint);
+            _bankingCard.Controls.Add(_bankAccounts);
+            FitBankingCard();
 
             var notes = Card("Notes", 140);
             _notes = AddMultiline(notes, "NOTES", 20, 48, 820, 72);
@@ -165,10 +191,10 @@ namespace CastRightCatchInvManagement
 
             var stack = new Panel { Dock = DockStyle.Fill, AutoScroll = true };
             notes.Dock = DockStyle.Top;
-            banking.Dock = DockStyle.Top;
+            _bankingCard.Dock = DockStyle.Top;
             identity.Dock = DockStyle.Top;
             stack.Controls.Add(notes);
-            stack.Controls.Add(banking);
+            stack.Controls.Add(_bankingCard);
             stack.Controls.Add(identity);
 
             Controls.Add(stack);
@@ -177,6 +203,14 @@ namespace CastRightCatchInvManagement
             Controls.Add(_title);
             FillTypes();
             ResetForm();
+        }
+
+        /// <summary>Grow the banking card so every account-name row stays visible.</summary>
+        private void FitBankingCard()
+        {
+            if (_bankingCard == null || _bankAccounts == null)
+                return;
+            _bankingCard.Height = Math.Max(200, _bankAccounts.Bottom + 16);
         }
 
         /// <summary>Reload Type names from Admin vendor-type settings.</summary>
@@ -207,6 +241,7 @@ namespace CastRightCatchInvManagement
             _balance.Text = MoneyFormat.Display(0m);
             _routing.Text = "";
             _account.Text = "";
+            _bankAccounts.Set(Array.Empty<string>());
             _notes.Text = "";
             _type.SelectedIndex = -1;
         }
@@ -234,6 +269,7 @@ namespace CastRightCatchInvManagement
             _routing.Text = DataFiles.GetRecord(record, DataFiles.RoutingNumber);
             _storedAccount = DataFiles.DigitsOnly(DataFiles.GetRecord(record, DataFiles.AccountNumber));
             _account.Text = DataFiles.MaskAccountNumber(_storedAccount);
+            _bankAccounts.Set(DataFiles.PartyBankAccounts(record));
         }
 
         /// <summary>Gold bar when this record is still waiting in Review.</summary>
@@ -298,7 +334,8 @@ namespace CastRightCatchInvManagement
                 ["Notes"] = _notes.Text.Trim(),
                 ["Description"] = _notes.Text.Trim(),
                 [DataFiles.RoutingNumber] = DataFiles.DigitsOnly(_routing.Text),
-                [DataFiles.AccountNumber] = DataFiles.ResolveAccountNumber(_account.Text, _storedAccount)
+                [DataFiles.AccountNumber] = DataFiles.ResolveAccountNumber(_account.Text, _storedAccount),
+                [DataFiles.BankAccountsColumn] = DataFiles.FormatPartyBankAccounts(_bankAccounts.Collect())
             };
             DataFiles.ApplyVendorCurrentBalance(fields, code, name, _company.Text.Trim());
 

@@ -12,6 +12,7 @@ namespace CastRightCatchInvManagement
         private readonly List<Dictionary<string, string>> _available = new();
         private readonly List<Dictionary<string, string>> _applied = new();
         private readonly Dictionary<string, decimal> _original = new(StringComparer.OrdinalIgnoreCase);
+        private List<string> _partyAccounts = new();
 
         private readonly DataGridView _availableGrid = new();
         private readonly DataGridView _appliedGrid = new();
@@ -259,14 +260,16 @@ namespace CastRightCatchInvManagement
             grid.RowHeadersVisible = false;
             grid.Columns.Add("Date", "Date");
             grid.Columns.Add("Amount", "Amount");
+            grid.Columns.Add("Status", "Status");
             grid.Columns.Add("Use", "Use");
             grid.Columns.Add("Account", "Account");
             grid.Columns.Add("Memo", "Memo");
             grid.Columns[0].Width = 90;
             grid.Columns[1].Width = 90;
-            grid.Columns[2].Width = 90;
-            grid.Columns[3].Width = 110;
-            grid.Columns[4].AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill;
+            grid.Columns[2].Width = 120;
+            grid.Columns[3].Width = 90;
+            grid.Columns[4].Width = 110;
+            grid.Columns[5].AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill;
         }
 
         /// <summary>Save applies the matched set; Cancel leaves the invoice unchanged.</summary>
@@ -325,19 +328,23 @@ namespace CastRightCatchInvManagement
             Task.Run(() =>
             {
                 List<Dictionary<string, string>> rows;
+                List<string> names;
                 try
                 {
                     rows = DataFiles.BankLinesForPayment(snapshot);
+                    names = DataFiles.PartyBankAccountsForInvoice(snapshot);
                 }
                 catch
                 {
                     rows = new List<Dictionary<string, string>>();
+                    names = new List<string>();
                 }
 
                 void Apply()
                 {
                     if (IsDisposed)
                         return;
+                    _partyAccounts = names;
                     SplitRows(rows);
                     PaintGrid(_availableGrid, _available, _search.Text);
                     PaintGrid(_appliedGrid, _applied, "");
@@ -374,8 +381,34 @@ namespace CastRightCatchInvManagement
                     _available.Add(row);
             }
 
-            SortByDate(_available);
+            SortAvailable(_available);
             SortByDate(_applied);
+        }
+
+        /// <summary>
+        /// Party account names first, then closest unused amount to the invoice total.
+        /// Newest date breaks a tie so recent deposits still sit above older ones.
+        /// </summary>
+        private void SortAvailable(List<Dictionary<string, string>> rows)
+        {
+            rows.Sort((a, b) =>
+            {
+                bool ma = DataFiles.BankLineMatchesPartyAccounts(a, _partyAccounts);
+                bool mb = DataFiles.BankLineMatchesPartyAccounts(b, _partyAccounts);
+                // Matching account names belong at the top of the matcher.
+                if (ma != mb)
+                    return ma ? -1 : 1;
+
+                decimal da = Math.Abs(BankFeed.AvailableFor(a, _number) - _amount);
+                decimal db = Math.Abs(BankFeed.AvailableFor(b, _number) - _amount);
+                int byPrice = da.CompareTo(db);
+                if (byPrice != 0)
+                    return byPrice;
+
+                DateTime.TryParse(DataFiles.GetRecord(a, "Date"), out var dateA);
+                DateTime.TryParse(DataFiles.GetRecord(b, "Date"), out var dateB);
+                return dateB.CompareTo(dateA);
+            });
         }
 
         /// <summary>Newest statement date first so recent deposits sit at the top.</summary>
@@ -430,8 +463,14 @@ namespace CastRightCatchInvManagement
                     to.Add(row);
             }
 
-            SortByDate(from);
-            SortByDate(to);
+            if (ReferenceEquals(from, _available))
+                SortAvailable(from);
+            else
+                SortByDate(from);
+            if (ReferenceEquals(to, _available))
+                SortAvailable(to);
+            else
+                SortByDate(to);
             PaintGrid(_availableGrid, _available, _search.Text);
             PaintGrid(_appliedGrid, _applied, "");
             UpdateTotals();
@@ -450,6 +489,7 @@ namespace CastRightCatchInvManagement
             {
                 string date = DataFiles.GetRecord(row, "Date");
                 string amount = DataFiles.GetRecord(row, "Amount");
+                string status = BankFeed.MatchStatus(row);
                 decimal use = available
                     ? BankFeed.AvailableFor(row, _number)
                     : BankFeed.AppliedHere(row);
@@ -458,12 +498,12 @@ namespace CastRightCatchInvManagement
                 // Search is set: skip lines that do not contain the typed text.
                 if (needle.Length > 0)
                 {
-                    string hay = date + " " + amount + " " + account + " " + memo;
+                    string hay = date + " " + amount + " " + status + " " + account + " " + memo;
                     if (hay.IndexOf(needle, StringComparison.OrdinalIgnoreCase) < 0)
                         continue;
                 }
 
-                int i = grid.Rows.Add(date, amount, MoneyFormat.Display(use), account, memo);
+                int i = grid.Rows.Add(date, amount, status, MoneyFormat.Display(use), account, memo);
                 grid.Rows[i].Tag = row;
             }
         }

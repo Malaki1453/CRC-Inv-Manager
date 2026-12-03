@@ -19,10 +19,17 @@ namespace CastRightCatchInvManagement
             "Type",
             "Vendor Code",
             "PO #",
-            AllocationsColumn
+            AllocationsColumn,
+            MatchStatusColumn,
+            CategoryColumn
         };
 
         public const string AllocationsColumn = "Allocations";
+        public const string MatchStatusColumn = "Status";
+        public const string CategoryColumn = "Category";
+        public const string StatusMatched = "Matched";
+        public const string StatusPartial = "Partially matched";
+        public const string StatusUnmatched = "Unmatched";
         internal const string AppliedHereKey = "__apply";
 
         private static readonly JsonSerializerOptions AllocJson = new()
@@ -42,10 +49,26 @@ namespace CastRightCatchInvManagement
             public string Type { get; set; } = "";
         }
 
-        /// <summary>Add Account, Description, External Id, Type, Vendor Code, and PO # if missing.</summary>
+        /// <summary>Add Account, Description, External Id, Type, Vendor Code, PO #, Allocations, Status, and Category if missing.</summary>
         public static void EnsureSchema()
         {
             SqliteInventory.EnsureColumns(DataFiles.BankTransactions, ExtraColumns);
+        }
+
+        /// <summary>
+        /// Matched when every penny is on invoices, Partially matched when some leftover
+        /// remains, Unmatched when nothing has been applied yet.
+        /// </summary>
+        public static string MatchStatus(Dictionary<string, string> row)
+        {
+            decimal used = AllocatedTotal(row);
+            // Nothing applied: still open for Receive Payment.
+            if (used <= 0)
+                return StatusUnmatched;
+            // Unapplied leftover: some of this line still needs an invoice.
+            if (Unapplied(row) > 0)
+                return StatusPartial;
+            return StatusMatched;
         }
 
         /// <summary>Stable id for a stored bank line: External Id plus account, else date+amount+description.</summary>
@@ -219,11 +242,13 @@ namespace CastRightCatchInvManagement
             {
                 row[AllocationsColumn] = "[]";
                 row["Invoice #"] = "";
+                row[MatchStatusColumn] = StatusUnmatched;
                 return;
             }
 
             row[AllocationsColumn] = JsonSerializer.Serialize(list, AllocJson);
             row["Invoice #"] = string.Join(", ", list.Select(item => item.Invoice).Distinct(StringComparer.OrdinalIgnoreCase));
+            row[MatchStatusColumn] = MatchStatus(row);
         }
 
         private sealed class AllocItem
@@ -330,8 +355,10 @@ namespace CastRightCatchInvManagement
                     ["Type"] = row.Type.Length > 0
                         ? row.Type
                         : row.Amount >= 0 ? "Deposit" : "Withdrawal",
-                    [DataFiles.RecordStatus] = DataFiles.RecordLive
+                    [DataFiles.RecordStatus] = DataFiles.RecordLive,
+                    [CategoryColumn] = BankCategories.Uncategorized
                 };
+                values[MatchStatusColumn] = MatchStatus(values);
                 SqliteInventory.Insert(DataFiles.BankTransactions, values);
                 added++;
             }
@@ -451,8 +478,8 @@ namespace CastRightCatchInvManagement
         }
 
         /// <summary>
-        /// Right-click Unmatch payment on a tagged bank line. Pass
-        /// <paramref name="invoiceNumber"/> on an invoice's statements grid so
+        /// Right-click Copy, Set category, and Unmatch payment on a bank line.
+        /// Pass <paramref name="invoiceNumber"/> on an invoice's statements grid so
         /// only that invoice's share is removed. Party and Banking grids list
         /// each allocated invoice when a line funds more than one.
         /// </summary>
@@ -468,21 +495,7 @@ namespace CastRightCatchInvManagement
 
                 var row = StatementRow(grid, e.RowIndex);
                 // Placeholder or empty row: leave the Copy-only cell menu.
-                if (row == null || !DataFiles.CanUnmatchBankLine(row))
-                    return;
-
-                var numbers = InvoiceNumbers(row);
-                string hint = (invoiceNumber ?? "").Trim();
-                if (hint.Length > 0)
-                {
-                    // This grid is for one invoice: skip lines that do not fund it.
-                    if (AllocatedTo(row, hint) <= 0)
-                        return;
-                    numbers = new[] { hint };
-                }
-
-                // No invoice share to drop: BindCellCopy still shows Copy.
-                if (numbers.Count == 0)
+                if (row == null)
                     return;
 
                 grid.ClearSelection();
@@ -492,27 +505,96 @@ namespace CastRightCatchInvManagement
                 int copyRow = e.RowIndex;
                 int copyCol = e.ColumnIndex;
                 menu.Items.Add("Copy", null, (_, _) => CopyStatementCell(grid, copyRow, copyCol));
-                if (numbers.Count == 1)
+                AddSetCategoryItem(menu, grid, row, after);
+
+                if (DataFiles.CanUnmatchBankLine(row))
                 {
-                    string number = numbers[0];
-                    menu.Items.Add("Unmatch payment", null, (_, _) =>
-                        ConfirmUnmatch(grid, row, number, after));
-                }
-                else
-                {
-                    var parent = new ToolStripMenuItem("Unmatch payment");
-                    foreach (var number in numbers)
+                    var numbers = InvoiceNumbers(row);
+                    string hint = (invoiceNumber ?? "").Trim();
+                    if (hint.Length > 0)
                     {
-                        string target = number;
-                        parent.DropDownItems.Add("Invoice " + target, null, (_, _) =>
-                            ConfirmUnmatch(grid, row, target, after));
+                        // This grid is for one invoice: skip unmatch when the line does not fund it.
+                        if (AllocatedTo(row, hint) <= 0)
+                            numbers = Array.Empty<string>();
+                        else
+                            numbers = new[] { hint };
                     }
 
-                    menu.Items.Add(parent);
+                    if (numbers.Count == 1)
+                    {
+                        string number = numbers[0];
+                        menu.Items.Add("Unmatch payment", null, (_, _) =>
+                            ConfirmUnmatch(grid, row, number, after));
+                    }
+                    else if (numbers.Count > 1)
+                    {
+                        var parent = new ToolStripMenuItem("Unmatch payment");
+                        foreach (var number in numbers)
+                        {
+                            string target = number;
+                            parent.DropDownItems.Add("Invoice " + target, null, (_, _) =>
+                                ConfirmUnmatch(grid, row, target, after));
+                        }
+
+                        menu.Items.Add(parent);
+                    }
                 }
 
                 menu.Show(grid, grid.PointToClient(Control.MousePosition));
             };
+        }
+
+        /// <summary>Submenu of Admin category names; writes the picked name onto the line.</summary>
+        private static void AddSetCategoryItem(
+            ContextMenuStrip menu,
+            DataGridView grid,
+            Dictionary<string, string> row,
+            Action? after)
+        {
+            var parent = new ToolStripMenuItem("Set category");
+            parent.Enabled = DataAccess.CanMutate(DataFiles.BankTransactions);
+            BankCategories.Reload();
+            string current = BankCategories.Display(DataFiles.GetRecord(row, CategoryColumn));
+            foreach (string name in BankCategories.Load())
+            {
+                string pick = name;
+                var item = new ToolStripMenuItem(pick, null, (_, _) =>
+                    ApplyCategory(grid, row, pick, after));
+                item.Checked = pick.Equals(current, StringComparison.OrdinalIgnoreCase);
+                parent.DropDownItems.Add(item);
+            }
+
+            // Deleted catalog name still on this line: keep it checked in the menu.
+            if (parent.DropDownItems.Cast<ToolStripItem>().All(item =>
+                    !(item.Text ?? "").Equals(current, StringComparison.OrdinalIgnoreCase)))
+            {
+                var leftover = new ToolStripMenuItem(current, null, (_, _) =>
+                    ApplyCategory(grid, row, current, after));
+                leftover.Checked = true;
+                parent.DropDownItems.Insert(Math.Min(1, parent.DropDownItems.Count), leftover);
+            }
+
+            menu.Items.Add(parent);
+        }
+
+        /// <summary>Write Category on this bank line and refresh the host grid.</summary>
+        private static void ApplyCategory(
+            DataGridView grid,
+            Dictionary<string, string> row,
+            string category,
+            Action? after)
+        {
+            var host = grid.FindForm();
+            var result = DataFiles.SetBankCategory(row, category);
+            if (host == null)
+                return;
+            if (!result.Ok)
+            {
+                ToastAlert.Error(host, result.Message);
+                return;
+            }
+
+            after?.Invoke();
         }
 
         /// <summary>Ask before dropping this invoice's share, then rewrite Paid / Outstanding.</summary>
@@ -581,19 +663,21 @@ namespace CastRightCatchInvManagement
                 return;
             grid.Columns.Add("Date", "Date");
             grid.Columns.Add("Amount", "Amount");
+            grid.Columns.Add(MatchStatusColumn, MatchStatusColumn);
             grid.Columns.Add("Account", "Account");
             grid.Columns.Add("Type", "Type");
             grid.Columns.Add(vendor ? "PO #" : "Invoice #", vendor ? "PO #" : "Invoice #");
             grid.Columns.Add("Description", "Description");
         }
 
-        /// <summary>Date, amount, account, type, memo columns for invoice details.</summary>
+        /// <summary>Date, amount, match status, account, type, memo columns for invoice details.</summary>
         public static void EnsureInvoiceColumns(DataGridView grid)
         {
             if (grid.Columns.Count > 0)
                 return;
             grid.Columns.Add("Date", "Date");
             grid.Columns.Add("Amount", "Amount");
+            grid.Columns.Add(MatchStatusColumn, MatchStatusColumn);
             grid.Columns.Add("Account", "Account");
             grid.Columns.Add("Type", "Type");
             grid.Columns.Add("Memo", "Memo");
@@ -625,6 +709,7 @@ namespace CastRightCatchInvManagement
                     i = grid.Rows.Add(
                         DataFiles.GetRecord(row, "Date"),
                         DataFiles.GetRecord(row, "Amount"),
+                        MatchStatus(row),
                         DataFiles.GetRecord(row, "Account"),
                         DataFiles.GetRecordAny(row, "Type", "Method"),
                         DataFiles.GetRecordAny(row, "Description", "Notes", "Reference"));
@@ -634,6 +719,7 @@ namespace CastRightCatchInvManagement
                     i = grid.Rows.Add(
                         DataFiles.GetRecord(row, "Date"),
                         DataFiles.GetRecord(row, "Amount"),
+                        MatchStatus(row),
                         DataFiles.GetRecord(row, "Account"),
                         DataFiles.GetRecordAny(row, "Type", "Method"),
                         vendor

@@ -36,7 +36,6 @@ namespace CastRightCatchInvManagement
             string email = received
                 ? ""
                 : FirstNonEmpty(AppState.CompanyEmail, "jwatts@castrightcatch.com");
-            string ein = received ? "" : FirstNonEmpty(AppState.Ein, "41-3723454");
             string defaultTerms = FirstNonEmpty(draft.Terms, AppState.PaymentTerms, "NET 15 DAYS");
             string orderNo = received ? draft.PoNumber : draft.SoNumber;
             string partyName = received ? draft.VendorName : draft.CustomerName;
@@ -83,13 +82,11 @@ namespace CastRightCatchInvManagement
             g.Fill(36, y, 540, 16, Theme.Navy);
             g.Text(42, y + 11, "SHIP VIA", 6.5f, true, Theme.Cream);
             g.Text(250, y + 11, received ? "CONTACT" : "SALES REP", 6.5f, true, Theme.Cream);
-            g.Text(470, y + 11, "TAX ID", 6.5f, true, Theme.Cream);
 
             y += 16;
             g.Rect(36, y, 540, 18);
             g.Text(42, y + 13, draft.ShipVia, 8, false, Theme.Ink);
             g.Text(250, y + 13, draft.SalesRep, 8, false, Theme.Ink);
-            g.Text(470, y + 13, ein, 8, false, Theme.Ink);
 
             y += 18;
             y += 12;

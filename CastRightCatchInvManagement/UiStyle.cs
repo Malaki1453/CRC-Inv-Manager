@@ -95,13 +95,7 @@ namespace CastRightCatchInvManagement
             toolbar.Controls.Add(setHost);
             toolbar.Controls.Add(resetHost);
 
-            grid.ColumnHeaderMouseClick += (_, e) =>
-            {
-                // Left-click still sorts; hide is a right-click on a real column.
-                if (e.Button != MouseButtons.Right || e.ColumnIndex < 0)
-                    return;
-                ShowRemoveColumnMenu(grid, e.ColumnIndex);
-            };
+            BindHideColumnMenu(grid);
 
             // Optional primary action (New invoice, etc.) sits on the right of the toolbar.
             if (!string.IsNullOrWhiteSpace(actionText) && actionClick != null)
@@ -374,6 +368,83 @@ namespace CastRightCatchInvManagement
                 new(pair.Text, pair.Click);
         }
 
+        /// <summary>Right-click a heading to hide that column.</summary>
+        internal static void BindHideColumnMenu(DataGridView grid)
+        {
+            grid.ColumnHeaderMouseClick += (_, e) =>
+            {
+                // Left-click still sorts; hide is a right-click on a real column.
+                if (e.Button != MouseButtons.Right || e.ColumnIndex < 0)
+                    return;
+                ShowRemoveColumnMenu(grid, e.ColumnIndex);
+            };
+        }
+
+        /// <summary>Receive Payment chip, right-click Show PDF / Receive Payment, and double-click details.</summary>
+        internal static void BindInvoiceGridActions(DataGridView grid)
+        {
+            BindRowEdit(
+                grid,
+                onEdit: null,
+                "Invoice",
+                "Edit",
+                ("Show PDF", record => ShowInvoicePdf(grid.FindForm(), record)),
+                new RowAction(
+                    "Receive Payment",
+                    record => ReceivePaymentForm.ShowFor(grid.FindForm(), record),
+                    DataFiles.CanMatchInvoicePayment));
+            BindReceivePaymentColumn(grid);
+            grid.CellDoubleClick += (_, e) =>
+            {
+                // Header double-click is not a record.
+                if (e.RowIndex < 0)
+                    return;
+                // Receive Payment is its own click; do not also open details.
+                if (e.ColumnIndex >= 0 &&
+                    e.ColumnIndex < grid.Columns.Count &&
+                    Theme.IsActionColumn(grid.Columns[e.ColumnIndex]))
+                    return;
+                RecordDetailsForm.ShowRecord(
+                    grid.FindForm(),
+                    "Invoice",
+                    DataFiles.GridRowToRecord(grid, e.RowIndex),
+                    DataFiles.Invoices);
+            };
+        }
+
+        /// <summary>Open the stored invoice PDF, or rebuild it from the invoice row if it is missing.</summary>
+        internal static void ShowInvoicePdf(IWin32Window? owner, Dictionary<string, string> record)
+        {
+            string invoiceNumber = DataFiles.GetRecord(record, "Invoice #").Trim();
+            // Received vendor invoices keep the stored file. Issued CRC invoices redraw so the lockup is current.
+            bool refresh = !DataFiles.IsReceivedInvoice(record);
+            Form? host = owner as Form ?? (owner as Control)?.FindForm();
+            DataFiles.ShowPdf(
+                DataFiles.PdfKindInvoice,
+                invoiceNumber,
+                "invoice " + invoiceNumber,
+                () =>
+                {
+                    var form = Navigator.Ensure<InvoicePdf>(AppPage.InvoicePdf);
+                    form.CreatePdfFromInvoice(record, error =>
+                    {
+                        // This page may have closed before the rebuild finished.
+                        if (host == null || host.IsDisposed)
+                            return;
+                        // Missing lines/customer: send the user to Create Invoice to finish it.
+                        if (error != null)
+                        {
+                            Navigator.GoTo(AppPage.InvoicePdf);
+                            ToastAlert.Error(host, error);
+                            return;
+                        }
+
+                        ToastAlert.Success(host, "Invoice " + invoiceNumber + " PDF was created.");
+                    });
+                },
+                refresh: refresh);
+        }
+
         /// <summary>Click the gold Receive Payment chip to open the bank-line matcher.</summary>
         public static void BindReceivePaymentColumn(DataGridView grid)
         {
@@ -456,7 +527,12 @@ namespace CastRightCatchInvManagement
 
                 // Review-only and denied tables cannot edit live rows; skip Edit when onEdit is null or mutate is denied.
                 if (onEdit != null && canMutate)
-                    menu.Items.Add(editText, null, (_, _) => onEdit(record));
+                {
+                    var editItem = menu.Items.Add(editText, null, (_, _) => onEdit(record));
+                    // Closed sales orders stay on the grid; Edit is grey and does nothing.
+                    if (table.Equals(DataFiles.Sales, StringComparison.OrdinalIgnoreCase))
+                        editItem.Enabled = DataFiles.SaleCanEdit(record);
+                }
                 // Delete needs a real table name so MutateDelete knows which SQLite table to change.
                 if (canMutate && table.Length > 0)
                 {
@@ -558,7 +634,8 @@ namespace CastRightCatchInvManagement
                     return !DataAccess.IsColumnHidden(table, key) &&
                            !DataAccess.IsColumnHidden(table, c.HeaderText) &&
                            !DataFiles.IsRetiredItemShelfLifeColumn(table, key) &&
-                           !DataFiles.IsBankAllocationsColumn(table, key);
+                           !DataFiles.IsBankAllocationsColumn(table, key) &&
+                           !DataFiles.IsOtherChargesColumn(key);
                 })
                 .OrderBy(c => c.DisplayIndex)
                 .ToList();

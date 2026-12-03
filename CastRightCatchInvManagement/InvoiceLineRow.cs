@@ -19,6 +19,7 @@ namespace CastRightCatchInvManagement
         private readonly Label _amount;
         private readonly Button _remove;
         private string _coo = "";
+        private string _packSize = "";
         private bool _locked;
         private bool _filling;
 
@@ -44,20 +45,20 @@ namespace CastRightCatchInvManagement
             _po = MakeBox();
             _product = MakeBox();
             _lot = MakeBox();
-            _ordered = MakeBox();
-            _shipped = MakeBox();
+            _ordered = MakeQtyBox();
+            _shipped = MakeQtyBox();
             _description = MakeBox();
-            _weight = MakeBox();
-            _price = MakeBox();
+            _weight = MakeQtyBox();
+            _price = MakeQtyBox();
             MoneyFormat.BindInput(_price);
             _amount = new Label
             {
                 AutoSize = false,
-                TextAlign = ContentAlignment.MiddleLeft,
+                TextAlign = ContentAlignment.MiddleRight,
                 Font = Theme.Body,
                 ForeColor = Theme.Ink,
                 BackColor = Theme.GridAlt,
-                Padding = new Padding(6, 0, 4, 0)
+                Padding = new Padding(4, 0, 8, 0)
             };
 
             _remove = new Button
@@ -174,9 +175,10 @@ namespace CastRightCatchInvManagement
                 Shipped = _shipped.Text.Trim(),
                 Description = _description.Text.Trim(),
                 Coo = _coo,
+                PackSize = _packSize,
                 Weight = _weight.Text.Trim(),
                 Price = MoneyFormat.Store(_price.Text),
-                Amount = ParseNumber(_amount.Text)
+                Amount = ComputedAmount()
             };
         }
 
@@ -193,6 +195,7 @@ namespace CastRightCatchInvManagement
                 _shipped.Text = line.Shipped ?? "";
                 _description.Text = line.Description ?? "";
                 _coo = line.Coo ?? "";
+                _packSize = line.PackSize ?? "";
                 _weight.Text = line.Weight ?? "";
                 _price.Text = MoneyFormat.Display(line.Price);
             }
@@ -243,24 +246,25 @@ namespace CastRightCatchInvManagement
             DrawLocked(e.Graphics, _po.Text, slots.Po);
             DrawLocked(e.Graphics, _product.Text, slots.Product);
             DrawLocked(e.Graphics, _lot.Text, slots.Lot);
-            DrawLocked(e.Graphics, _ordered.Text, slots.Ordered);
-            DrawLocked(e.Graphics, _shipped.Text, slots.Shipped);
+            DrawLocked(e.Graphics, _ordered.Text, slots.Ordered, right: true);
+            DrawLocked(e.Graphics, _shipped.Text, slots.Shipped, right: true);
             DrawLocked(e.Graphics, _description.Text, slots.Description);
-            DrawLocked(e.Graphics, _weight.Text, slots.Weight);
-            DrawLocked(e.Graphics, MoneyFormat.Display(_price.Text), slots.Price);
-            DrawLocked(e.Graphics, MoneyFormat.Display(_amount.Text), slots.Amount);
+            DrawLocked(e.Graphics, _weight.Text, slots.Weight, right: true);
+            DrawLocked(e.Graphics, MoneyFormat.Display(_price.Text), slots.Price, right: true);
+            DrawLocked(e.Graphics, _amount.Text, slots.Amount, right: true);
         }
 
         /// <summary>Paint one frozen cell so locked lines still show their values.</summary>
-        private static void DrawLocked(Graphics g, string text, Rectangle slot)
+        private static void DrawLocked(Graphics g, string text, Rectangle slot, bool right = false)
         {
+            var align = right ? TextFormatFlags.Right : TextFormatFlags.Left;
             TextRenderer.DrawText(
                 g,
                 text,
                 Theme.Body,
                 slot,
                 Theme.Ink,
-                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                align | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
         }
 
         /// <summary>Ask the parent form to fill this PO when the user leaves the PO box.</summary>
@@ -349,9 +353,7 @@ namespace CastRightCatchInvManagement
         /// <summary>Amount is weight times price; skip the write when the text did not change.</summary>
         private void RecalcAmount()
         {
-            decimal weight = ParseNumber(_weight.Text);
-            decimal price = ParseNumber(_price.Text);
-            string text = MoneyFormat.Display(weight * price);
+            string text = MoneyFormat.Compact(ComputedAmount());
             // Avoid a TextChanged loop when the formatted amount is already showing.
             if (_amount.Text == text)
                 return;
@@ -359,6 +361,10 @@ namespace CastRightCatchInvManagement
             _amount.Text = text;
             _filling = false;
         }
+
+        /// <summary>Exact line total used for save; the label may show 1.23m instead of every zero.</summary>
+        private decimal ComputedAmount() =>
+            ParseNumber(_weight.Text) * ParseNumber(_price.Text);
 
         /// <summary>Place editors in the shared invoice-line column slots.</summary>
         private void LayoutFields()
@@ -396,6 +402,14 @@ namespace CastRightCatchInvManagement
             Theme.StyleField(box);
             box.BorderStyle = BorderStyle.None;
             box.Height = 26;
+            return box;
+        }
+
+        /// <summary>Qty and money editor; right-aligned so cents stay visible in a tight column.</summary>
+        private static TextBox MakeQtyBox()
+        {
+            var box = MakeBox();
+            box.TextAlign = HorizontalAlignment.Right;
             return box;
         }
 
@@ -449,14 +463,14 @@ namespace CastRightCatchInvManagement
             int h = 26;
             int gap = 6;
             int remove = 28;
-            int inner = Math.Max(400, width - pad * 2 - remove - gap);
+            int inner = Math.Max(560, width - pad * 2 - remove - gap);
             int po = 130;
             int product = 72;
             int lot = 128;
             int qty = 52;
-            int weight = 64;
-            int price = 64;
-            int amount = 74;
+            int weight = 76;
+            int price = 88;
+            int amount = 118;
             int used = po + product + lot + qty + qty + weight + price + amount + gap * 7;
             int desc = Math.Max(80, inner - used);
 
@@ -498,6 +512,7 @@ namespace CastRightCatchInvManagement
         public string Shipped { get; set; } = "";
         public string Description { get; set; } = "";
         public string Coo { get; set; } = "";
+        public string PackSize { get; set; } = "";
         public string Weight { get; set; } = "";
         public string Price { get; set; } = "";
         public decimal Amount { get; set; }

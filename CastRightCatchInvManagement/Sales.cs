@@ -28,7 +28,13 @@ namespace CastRightCatchInvManagement
                 "Sale",
                 "Edit Sale",
                 ("Show PDF", ShowSalePdf),
-                ("Add to Invoice", record => AddSaleRecordToInvoice(record, stayOnPage: Navigator.IsOpen(AppPage.InvoicePdf))));
+                new UiStyle.RowAction(
+                    "Add to Invoice",
+                    record => AddSaleRecordToInvoice(
+                        record,
+                        this,
+                        stayOnPage: Navigator.IsOpen(AppPage.InvoicePdf)),
+                    DataFiles.SaleCanInvoice));
             DataFiles.DataChanged += LoadTable;
             dataGridView1.CellMouseClick += dataGridView1_CellMouseClick;
             dataGridView1.CellMouseDown += dataGridView1_CellMouseDown;
@@ -77,6 +83,11 @@ namespace CastRightCatchInvManagement
             if ((ModifierKeys & Keys.Shift) != Keys.Shift)
                 return;
 
+            var record = DataFiles.GridRowToRecord(dataGridView1, e.RowIndex);
+            // Not Ready to Invoice, or already invoiced: Shift+click must not start a second invoice.
+            if (!DataFiles.SaleCanInvoice(record))
+                return;
+
             AddSaleToDocument(e.RowIndex, invoice: true, stayOnPage: true);
         }
 
@@ -95,19 +106,42 @@ namespace CastRightCatchInvManagement
         }
 
         /// <summary>
-        /// Push this grid row onto Create Invoice or Create Sales Order.
-        /// Uses customer PO (and SO # if present) so every matching sale line is added, not only this row.
-        /// <paramref name="invoice"/> true = invoice form; false = sales-order form.
-        /// <paramref name="stayOnPage"/> true = do not navigate away after a successful add.
+        /// Fill Create Invoice from this sale (every line on the customer PO / SO #).
+        /// Same path as right-click Add to Invoice. <paramref name="onSuccess"/> runs after a successful add
+        /// (sales-order details closes itself). <paramref name="stayOnPage"/> true keeps Sales visible
+        /// (Shift+click, or Create Invoice already open).
         /// </summary>
-        private void AddSaleRecordToInvoice(Dictionary<string, string> record, bool stayOnPage)
+        internal static void AddSaleRecordToInvoice(
+            Dictionary<string, string> record,
+            Control? toastHost,
+            bool stayOnPage,
+            Action? onSuccess = null)
         {
             // SalePo is Invoice # (customer PO). Grid PO # is the purchase lot, shown as "Lot #".
             string po = DataFiles.SalePo(record);
             string so = DataFiles.GetRecord(record, "SO #");
             // Prefill looks up sale lines by customer PO (Invoice #) or SO #, not the purchase lot.
             if (po.Length == 0 && so.Length == 0)
+            {
+                ShowAddResultOn(toastHost, "This sales order has no SO # or customer PO.");
                 return;
+            }
+
+            // An issued invoice already exists for this SO: do not start a second one.
+            if (DataFiles.SaleAlreadyInvoiced(record))
+            {
+                ShowAddResultOn(toastHost, "This sales order already has an invoice.");
+                return;
+            }
+
+            // Status is still Open (or another non-ready value): Ready to Invoice is the step before billing.
+            if (!DataFiles.SaleIsReadyToInvoice(record))
+            {
+                ShowAddResultOn(
+                    toastHost,
+                    "Mark this sales order Ready to Invoice before creating an invoice.");
+                return;
+            }
 
             var prefill = new InvoiceSalePrefill
             {
@@ -121,10 +155,19 @@ namespace CastRightCatchInvManagement
             var form = Navigator.Ensure<InvoicePdf>(AppPage.InvoicePdf);
             form.TryAddSale(prefill, error =>
             {
-                // Errors stay on this page; stayOnPage is Shift+click so the user can add more sales.
-                if (error != null || stayOnPage)
+                if (error != null)
                 {
-                    ShowAddResultSafe(error);
+                    ShowAddResultOn(toastHost, error);
+                    return;
+                }
+
+                onSuccess?.Invoke();
+                // Shift+click / already-open Create Invoice: stay put. Otherwise open Create Invoice.
+                if (stayOnPage)
+                {
+                    // Details already closed itself; skip a success toast on a disposed host.
+                    if (onSuccess == null)
+                        ShowAddResultOn(toastHost, null);
                     return;
                 }
 
@@ -153,6 +196,13 @@ namespace CastRightCatchInvManagement
                     DataFiles.OpenPdf(existing, DataFiles.PdfKindSalesOrder, so);
                     return;
                 }
+
+                // Closed orders without a stored PDF still must not open Create Sales Order.
+                if (!DataFiles.SaleCanEdit(record))
+                {
+                    ShowAddResultSafe("This sales order is closed and cannot be edited.");
+                    return;
+                }
             }
 
             var prefill = new InvoiceSalePrefill
@@ -164,21 +214,10 @@ namespace CastRightCatchInvManagement
                 CustomerName = DataFiles.GetRecord(record, "Customer")
             };
 
-            // Right-click / Shift+click path: Create Invoice.
+            // Shift+click path: Create Invoice, stay on Sales.
             if (invoice)
             {
-                var form = Navigator.Ensure<InvoicePdf>(AppPage.InvoicePdf);
-                form.TryAddSale(prefill, error =>
-                {
-                    // Stay on Sales after Shift+click, or when the add failed.
-                    if (error != null || stayOnPage)
-                    {
-                        ShowAddResultSafe(error);
-                        return;
-                    }
-
-                    Navigator.GoTo(AppPage.InvoicePdf);
-                });
+                AddSaleRecordToInvoice(record, this, stayOnPage);
                 return;
             }
 
@@ -200,30 +239,26 @@ namespace CastRightCatchInvManagement
         /// Show the add result on the UI thread. TryAddSale may finish from a callback
         /// after this form has been torn down or from a different thread.
         /// </summary>
-        private void ShowAddResultSafe(string? error)
+        private void ShowAddResultSafe(string? error) => ShowAddResultOn(this, error);
+
+        /// <summary>Toast on <paramref name="host"/>: error text, or a short success if the lines were added.</summary>
+        private static void ShowAddResultOn(Control? host, string? error)
         {
-            // TryAddSale can finish after this page was closed.
-            if (IsDisposed)
+            // TryAddSale can finish after the caller was closed.
+            if (host == null || host.IsDisposed)
                 return;
             // Callbacks may arrive off the UI thread.
-            if (InvokeRequired)
+            if (host.InvokeRequired)
             {
-                BeginInvoke(() => ShowAddResult(error));
+                host.BeginInvoke(() => ShowAddResultOn(host, error));
                 return;
             }
 
-            ShowAddResult(error);
-        }
-
-        /// <summary>Toast on this page: error text, or a short success if the lines were added.</summary>
-        private void ShowAddResult(string? error)
-        {
             // Null error means the sale lines were added.
             if (error != null)
-                ToastAlert.Error(this, error);
-            // Success toast when Shift+click (or a failed-path retry) stayed on this page.
+                ToastAlert.Error(host, error);
             else
-                ToastAlert.Success(this, "The information was added.");
+                ToastAlert.Success(host, "The information was added.");
         }
 
         /// <summary>Read one visible cell by column heading. Unused by the click handlers; kept for callers that need a single field.</summary>

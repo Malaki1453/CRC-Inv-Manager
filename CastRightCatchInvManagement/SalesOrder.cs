@@ -29,12 +29,12 @@ namespace CastRightCatchInvManagement
         private bool _freightSectionBad;
         private TextBox _overhead = null!;
         private TextBox _freight = null!;
-        private TextBox _other = null!;
+        private OtherChargesEditor _otherCharges = null!;
         private Panel _overheadHost = null!;
         private Panel _freightLbHost = null!;
-        private Panel _otherHost = null!;
-        private DateTimePicker _paymentTerm = null!;
-        private string _customerTerms = "";
+        private TextBox _paymentTerm = null!;
+        private TextBox _dueDate = null!;
+        private bool _syncingPayment;
         private ComboBox _status = null!;
         private Panel _lineHost = null!;
         private Label _modeLabel = null!;
@@ -100,6 +100,17 @@ namespace CastRightCatchInvManagement
             {
                 MessageBox.Show("This account can only view sales.", "Edit Sale",
                     MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+
+            // Closed (invoiced) sales orders are locked; edit the invoice instead.
+            if (!DataFiles.SaleCanEdit(record))
+            {
+                MessageBox.Show(
+                    "This sales order is closed and cannot be edited.",
+                    "Edit Sale",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Information);
                 return;
             }
 
@@ -171,6 +182,17 @@ namespace CastRightCatchInvManagement
                 return;
             }
 
+            // Closed sales orders stay locked; middle-click / fill must not open them for edit.
+            if (prefill.So.Length > 0)
+            {
+                var existing = DataFiles.FindSalesBySo(prefill.So);
+                if (existing.Count > 0 && !DataFiles.SaleCanEdit(existing[0]))
+                {
+                    done("This sales order is closed and cannot be edited.");
+                    return;
+                }
+            }
+
             // Keep an existing SO # from the sale when the ticket is still blank.
             if (prefill.So.Length > 0)
                 _soNo.Text = prefill.So;
@@ -208,7 +230,7 @@ namespace CastRightCatchInvManagement
         /// <summary>Sales-order header: customer, dates, freight, and ship-to.</summary>
         private CardPanel BuildHeader()
         {
-            _headerCard = new CardPanel { Height = 338, Padding = new Padding(16, 10, 16, 10) };
+            _headerCard = new CardPanel { Height = 388, Padding = new Padding(16, 10, 16, 10) };
             var card = _headerCard;
 
             _modeLabel = new Label
@@ -228,16 +250,26 @@ namespace CastRightCatchInvManagement
 
             _orderDate = AddDate(card, "ORDER DATE", 20, 86, 130);
             _releaseDate = AddDate(card, "SHIP DATE", 164, 86, 130);
-            _paymentTerm = AddDate(card, "PAYMENT TERM", 308, 86, 130);
-            _orderDate.ValueChanged += (_, _) => ApplyPaymentDue();
-            _status = AddCombo(card, "STATUS", 452, 86, 130);
+            _paymentTerm = AddField(card, "PAYMENT TERM", 308, 86, 110);
+            _paymentTerm.MaxLength = 4;
+            _paymentTerm.PlaceholderText = "Days";
+            _paymentTerm.KeyPress += PaymentTermKeyPress;
+            _paymentTerm.TextChanged += (_, _) => ApplyPaymentDue();
+            _paymentTerm.Leave += (_, _) => NormalizePaymentTerm();
+            _dueDate = AddField(card, "DUE DATE", 432, 86, 130);
+            Theme.StyleComputedField(_dueDate);
+            _releaseDate.ValueChanged += (_, _) => ApplyPaymentDue();
+            _status = AddCombo(card, "STATUS", 576, 86, 130);
             _status.DropDownStyle = ComboBoxStyle.DropDownList;
             SelectStatus(_status, "Open");
 
-            _warehouse = AddField(card, "WAREHOUSE", 20, 136, 150);
+            _email = AddField(card, "EMAIL", 20, 136, 200);
+            _contactPhone = AddField(card, "PHONE", 234, 136, 140);
+
+            _warehouse = AddField(card, "WAREHOUSE", 20, 186, 150);
             _freightSection = new Panel
             {
-                Location = new Point(180, 132),
+                Location = new Point(180, 182),
                 Size = new Size(294, 50),
                 BackColor = Theme.Cream
             };
@@ -253,24 +285,21 @@ namespace CastRightCatchInvManagement
                 e.Graphics.DrawRectangle(pen, 0, 0, _freightSection.Width - 1, _freightSection.Height - 1);
             };
             card.Controls.Add(_freightSection);
-            _contact = AddField(card, "CONTACT", 482, 136, 150);
+            _contact = AddField(card, "CONTACT", 482, 186, 150);
 
-            _email = AddField(card, "EMAIL", 20, 186, 200);
-            _contactPhone = AddField(card, "PHONE", 234, 186, 140);
-
-            _billing = AddMultiline(card, "BILLING ADDRESS", 388, 186, 360, 48);
+            _billing = AddMultiline(card, "BILLING ADDRESS", 388, 236, 360, 48);
             _billing.PlaceholderText = "Street, city, state, ZIP";
             _shippingDifferent = new CheckBox
             {
                 Text = "Shipping is different from billing",
                 AutoSize = true,
-                Location = new Point(388, 252),
+                Location = new Point(388, 308),
                 Font = Theme.Small,
                 ForeColor = Theme.Ink
             };
             _shipHost = new Panel
             {
-                Location = new Point(388, 274),
+                Location = new Point(388, 330),
                 Size = new Size(360, 64),
                 Visible = false,
                 BackColor = Theme.Cream
@@ -307,11 +336,12 @@ namespace CastRightCatchInvManagement
             _address.TextChanged += (_, _) => SyncSaveAddressOffer();
             _customer.TextChanged += (_, _) => SyncSaveAddressOffer();
             _customerCode.TextChanged += (_, _) => SyncSaveAddressOffer();
-            RelayoutAddressBlock();
 
-            _other = AddCostField(card, "OTHER / LB", 20, 242, 110, out _otherHost);
-            _freight = AddCostField(card, "FREIGHT / LB", 154, 242, 120, out _freightLbHost);
-            _overhead = AddCostField(card, "OVERHEAD / LB", 288, 242, 120, out _overheadHost);
+            _otherCharges = new OtherChargesEditor { Location = new Point(20, 236) };
+            _otherCharges.Changed += (_, _) => SyncCostFields();
+            card.Controls.Add(_otherCharges);
+            _freight = AddCostField(card, "FREIGHT / LB", 20, 242, 120, out _freightLbHost);
+            _overhead = AddCostField(card, "OVERHEAD / LB", 154, 242, 120, out _overheadHost);
 
             _customerCodeSuggest = new LookupSuggest(_customerCode, () => _customerHits, codeFirst: true, ApplyCustomerHit);
             _customerNameSuggest = new LookupSuggest(_customer, () => _customerHits, codeFirst: false, ApplyCustomerHit);
@@ -333,7 +363,7 @@ namespace CastRightCatchInvManagement
                 codeFirst: false,
                 hit => _warehouse.Text = hit.Name.Length > 0 ? hit.Name : hit.Code);
 
-            foreach (var box in new[] { _overhead, _freight, _other })
+            foreach (var box in new[] { _overhead, _freight })
             {
                 MoneyFormat.BindInput(box);
                 box.TextChanged += (_, _) => RecalcLines();
@@ -406,11 +436,11 @@ namespace CastRightCatchInvManagement
                 DrawHeader(e.Graphics, "LOT #", slots.Lot);
                 DrawHeader(e.Graphics, "DESCRIPTION", slots.Description);
                 DrawHeader(e.Graphics, "COO", slots.Coo);
-                DrawHeader(e.Graphics, "PACK", slots.UnitSize);
-                DrawHeader(e.Graphics, "CS", slots.Cases);
-                DrawHeader(e.Graphics, "VOLUME", slots.Volume);
-                DrawHeader(e.Graphics, "PRICE / LB", slots.Price);
-                DrawHeader(e.Graphics, "AMOUNT", slots.Amount);
+                DrawHeader(e.Graphics, "PACK", slots.UnitSize, right: true);
+                DrawHeader(e.Graphics, "CS", slots.Cases, right: true);
+                DrawHeader(e.Graphics, "VOLUME", slots.Volume, right: true);
+                DrawHeader(e.Graphics, "PRICE / LB", slots.Price, right: true);
+                DrawHeader(e.Graphics, "AMOUNT", slots.Amount, right: true);
             };
 
             _lineHost = new Panel
@@ -576,15 +606,16 @@ namespace CastRightCatchInvManagement
         }
 
         /// <summary>Paint a navy column caption into a line-header slot.</summary>
-        private static void DrawHeader(Graphics g, string text, Rectangle slot)
+        private static void DrawHeader(Graphics g, string text, Rectangle slot, bool right = false)
         {
+            var align = right ? TextFormatFlags.Right : TextFormatFlags.Left;
             TextRenderer.DrawText(
                 g,
                 text,
                 Theme.Caption,
                 new Rectangle(slot.X, 0, slot.Width, 28),
                 Theme.HeaderText,
-                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                align | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
         }
 
         /// <summary>Totals plus Save, Add Another, and Clear.</summary>
@@ -815,7 +846,17 @@ namespace CastRightCatchInvManagement
         /// <summary>Stack Ship To and save-address under billing; grow the header when shipping is open.</summary>
         private void RelayoutAddressBlock()
         {
-            int y = 252;
+            int y = _billing != null ? _billing.Bottom + 8 : 308;
+            void PushBelow(Control? box)
+            {
+                // Left-column extras (Other, Freight / LB) must not shove the right-side address block down.
+                if (box != null && box.Visible && box.Left >= 380)
+                    y = Math.Max(y, box.Bottom + 8);
+            }
+
+            PushBelow(_otherCharges);
+            PushBelow(_freightLbHost);
+            PushBelow(_overheadHost);
             _shippingDifferent.Location = new Point(388, y);
             y = _shippingDifferent.Bottom + 4;
             _shipHost.Visible = _shippingDifferent.Checked;
@@ -831,7 +872,13 @@ namespace CastRightCatchInvManagement
                 bottom = Math.Max(bottom, _shipHost.Bottom);
             if (_saveAddress.Visible)
                 bottom = Math.Max(bottom, _saveAddress.Bottom);
-            _headerCard.Height = Math.Max(338, bottom + 16);
+            if (_otherCharges != null)
+                bottom = Math.Max(bottom, _otherCharges.Bottom);
+            if (_freightLbHost != null && _freightLbHost.Visible)
+                bottom = Math.Max(bottom, _freightLbHost.Bottom);
+            if (_overheadHost != null && _overheadHost.Visible)
+                bottom = Math.Max(bottom, _overheadHost.Bottom);
+            _headerCard.Height = Math.Max(388, bottom + 16);
         }
 
         /// <summary>Billing typed on the ticket.</summary>
@@ -1248,18 +1295,18 @@ namespace CastRightCatchInvManagement
                 _warehouse.Text = "";
                 _freightCo.Text = "";
                 SelectFreightTerms(_freightTerms, "");
-                _customerTerms = "";
-                _paymentTerm.Value = DateTime.Today;
+                _paymentTerm.Text = "";
             }
 
             _overhead.Text = "";
             _freight.Text = "";
-            _other.Text = "";
+            _otherCharges.Set(Array.Empty<DataFiles.OtherCharge>());
             _customerPo.Text = po;
             RefreshLookups();
             _soNo.Text = DataFiles.NextSalesOrderNumber();
             _orderDate.Value = DateTime.Today;
             _releaseDate.Value = DateTime.Today;
+            ApplyPaymentDue();
             SelectStatus(_status, "Open");
             SetMode(false);
             AddLine();
@@ -1331,41 +1378,70 @@ namespace CastRightCatchInvManagement
                     SelectFreightTerms(_freightTerms, terms);
             }
 
-            if (_customerTerms.Length == 0)
+            if (_paymentTerm.Text.Trim().Length == 0)
                 SetPaymentFromSale(record);
         }
 
-        /// <summary>Due date is order date plus the days in the customer’s Terms.</summary>
+        /// <summary>Due date is ship date plus the days in Payment Term, and cannot be typed.</summary>
         private void ApplyPaymentDue()
         {
-            if (_customerTerms.Length == 0)
+            if (_syncingPayment || _dueDate == null || _releaseDate == null)
                 return;
-            _paymentTerm.Value = DataFiles.DueDateFromTerms(_orderDate.Value.Date, _customerTerms);
+            _syncingPayment = true;
+            try
+            {
+                DateTime due = DataFiles.DueDateFromShipAndTerms(_releaseDate.Value.Date, _paymentTerm.Text);
+                _dueDate.Text = due.ToString("MM/dd/yyyy");
+            }
+            finally
+            {
+                _syncingPayment = false;
+            }
         }
 
-        /// <summary>Restore a stored due date, or compute one from Payment Term days.</summary>
+        /// <summary>Show stored Payment Term days, converting a leftover date value into days from ship.</summary>
         private void SetPaymentFromSale(Dictionary<string, string> record)
         {
             string payment = DataFiles.GetRecord(record, DataFiles.PaymentTermColumn);
-            string due = DataFiles.GetRecord(record, "Due Date");
-            if (DateTime.TryParse(due, out var dueDate))
-            {
-                _customerTerms = payment;
-                _paymentTerm.Value = dueDate.Date;
-                return;
-            }
-
-            if (payment.Length == 0)
-                return;
-            if (DateTime.TryParse(payment, out var asDate))
-            {
-                _customerTerms = "";
-                _paymentTerm.Value = asDate.Date;
-                return;
-            }
-
-            _customerTerms = payment;
+            if (payment.Length > 0)
+                _paymentTerm.Text = PaymentTermDaysText(payment, record);
             ApplyPaymentDue();
+        }
+
+        /// <summary>Payment Term as a day count; a stored calendar date becomes days after ship date.</summary>
+        private static string PaymentTermDaysText(string payment, Dictionary<string, string> record)
+        {
+            DateTime ship = DateTime.TryParse(DataFiles.GetRecord(record, "Ship Date"), out var shipDate)
+                ? shipDate.Date
+                : DateTime.Today;
+            // Old rows stored the due date in Payment Term: turn that into days from ship.
+            if (payment.IndexOfAny(new[] { '/', '-' }) >= 0 &&
+                DateTime.TryParse(payment, out var asDate))
+                return Math.Max(0, (int)(asDate.Date - ship).TotalDays)
+                    .ToString(CultureInfo.InvariantCulture);
+
+            if (DataFiles.TermDays(payment) is int days)
+                return days.ToString(CultureInfo.InvariantCulture);
+            return payment.Trim();
+        }
+
+        /// <summary>Keep only a day count in Payment Term after the user leaves the box.</summary>
+        private void NormalizePaymentTerm()
+        {
+            if (DataFiles.TermDays(_paymentTerm.Text) is int days)
+            {
+                string text = days.ToString(CultureInfo.InvariantCulture);
+                if (_paymentTerm.Text != text)
+                    _paymentTerm.Text = text;
+            }
+        }
+
+        /// <summary>Payment Term is a day count, so letters and punctuation stay out.</summary>
+        private static void PaymentTermKeyPress(object? sender, KeyPressEventArgs e)
+        {
+            if (char.IsControl(e.KeyChar) || char.IsDigit(e.KeyChar))
+                return;
+            e.Handled = true;
         }
 
         /// <summary>Fill customer fields from a known customer record.</summary>
@@ -1408,9 +1484,11 @@ namespace CastRightCatchInvManagement
             // Customer code is the lookup key; always write when the sale has one.
             if (code.Length > 0)
                 _customerCode.Text = code;
-            if (terms.Length > 0 && (overwrite || _customerTerms.Length == 0))
+            if (terms.Length > 0 && (overwrite || _paymentTerm.Text.Trim().Length == 0))
             {
-                _customerTerms = terms;
+                _paymentTerm.Text = DataFiles.TermDays(terms) is int days
+                    ? days.ToString(CultureInfo.InvariantCulture)
+                    : terms.Trim();
                 ApplyPaymentDue();
             }
             Put(_contact, contact);
@@ -1437,7 +1515,7 @@ namespace CastRightCatchInvManagement
         {
             return new SalesOrderDraft
             {
-                SoNumber = _soNo.Text.Trim(),
+                SoNumber = _editing && _editSo.Length > 0 ? _editSo : _soNo.Text.Trim(),
                 OrderDate = _orderDate.Value.Date,
                 ReleaseDate = _releaseDate.Value.Date,
                 CustomerCode = _customerCode.Text.Trim(),
@@ -1451,8 +1529,10 @@ namespace CastRightCatchInvManagement
                 Warehouse = _warehouse.Text.Trim(),
                 CustomerPo = _customerPo.Text.Trim(),
                 Status = _status.Text.Trim(),
-                PaymentTerms = _customerTerms,
-                DueDate = _paymentTerm.Value.Date,
+                PaymentTerms = _paymentTerm.Text.Trim(),
+                DueDate = DateTime.TryParse(_dueDate.Text, out var due)
+                    ? due.Date
+                    : DataFiles.DueDateFromShipAndTerms(_releaseDate.Value.Date, _paymentTerm.Text),
                 FreightCompany = _freightCo.Text.Trim(),
                 FreightTerms = _freightTerms.Text.Trim(),
                 Lines = _lines.Select(row =>
@@ -1480,6 +1560,7 @@ namespace CastRightCatchInvManagement
                 amount += SalesOrderLineRow.ParseNumber(line.Amount);
             }
 
+            amount += _otherCharges?.FlatTotal() ?? 0;
             _totalCases.Text = cases.ToString("0.###", CultureInfo.InvariantCulture);
             _totalVolume.Text = MoneyFormat.Plain(volume);
             _totalAmount.Text = MoneyFormat.Display(amount);
@@ -1749,7 +1830,8 @@ namespace CastRightCatchInvManagement
                 [DataFiles.FreightTermsColumn] = draft.FreightTerms,
                 ["Overhead / LB"] = MoneyFormat.Store(_overhead.Text),
                 ["Freight / LB"] = MoneyFormat.Store(_freight.Text),
-                ["Other / LB"] = MoneyFormat.Store(_other.Text)
+                ["Other / LB"] = MoneyFormat.Store(_otherCharges.PerPoundTotal()),
+                [DataFiles.OtherChargesColumn] = DataFiles.FormatOtherCharges(_otherCharges.Collect())
             };
         }
 
@@ -1780,7 +1862,7 @@ namespace CastRightCatchInvManagement
             SelectFreightTerms(_freightTerms, DataFiles.GetRecord(rows[0], DataFiles.FreightTermsColumn));
             _overhead.Text = MoneyFormat.Display(DataFiles.GetRecord(rows[0], "Overhead / LB"));
             _freight.Text = MoneyFormat.Display(DataFiles.GetRecord(rows[0], "Freight / LB"));
-            _other.Text = MoneyFormat.Display(DataFiles.GetRecord(rows[0], "Other / LB"));
+            _otherCharges.Set(DataFiles.OtherCharges(rows[0]));
             SyncCostFields();
 
 
@@ -1814,9 +1896,30 @@ namespace CastRightCatchInvManagement
             // Add Another is only for a new ticket, not an in-place edit.
             if (_another != null)
                 _another.Visible = !editing;
+            LockSoNumber(editing);
         }
 
-        /// <summary>Show Freight / LB when Freight Co is filled. Other / LB always stays.</summary>
+        /// <summary>SO # is the row key; freeze it on edit the same way Invoice # is frozen.</summary>
+        private void LockSoNumber(bool locked)
+        {
+            if (_soNo == null)
+                return;
+            if (locked)
+            {
+                Theme.StyleComputedField(_soNo);
+                return;
+            }
+
+            Theme.StyleField(_soNo);
+            _soNo.ReadOnly = false;
+            _soNo.TabStop = true;
+            _soNo.Cursor = Cursors.IBeam;
+        }
+
+        /// <summary>
+        /// Other sits under Warehouse. Freight / LB and Overhead / LB follow Other when they show.
+        /// Email / Phone stay on the row above Warehouse.
+        /// </summary>
         private void SyncCostFields()
         {
             bool showFreight = _freightCo.Text.Trim().Length > 0;
@@ -1828,18 +1931,22 @@ namespace CastRightCatchInvManagement
             _freightLbHost.Visible = showFreight;
             _overheadHost.Visible = showOverhead;
 
+            int otherY = (_warehouse?.Bottom ?? 228) + 8;
+            if (_otherCharges != null)
+                _otherCharges.Location = new Point(20, otherY);
+
+            int below = (_otherCharges?.Bottom ?? 310) + 8;
             int x = 20;
-            _otherHost.Location = new Point(x, 242);
-            x += _otherHost.Width + 14;
             if (showFreight)
             {
-                _freightLbHost.Location = new Point(x, 242);
+                _freightLbHost.Location = new Point(x, below);
                 x += _freightLbHost.Width + 14;
             }
 
             if (showOverhead)
-                _overheadHost.Location = new Point(x, 242);
+                _overheadHost.Location = new Point(x, below);
 
+            RelayoutAddressBlock();
             RecalcLines();
         }
 
@@ -1852,12 +1959,12 @@ namespace CastRightCatchInvManagement
 
         /// <summary>Header overhead / lb applied to every product line.</summary>
         private decimal SharedOverhead() =>
-            _overheadHost.Visible ? SalesOrderLineRow.ParseNumber(_overhead.Text) : 0;
+            _overheadHost?.Visible == true ? SalesOrderLineRow.ParseNumber(_overhead.Text) : 0;
         /// <summary>Header freight / lb applied to every product line.</summary>
         private decimal SharedFreight() =>
-            _freightLbHost.Visible ? SalesOrderLineRow.ParseNumber(_freight.Text) : 0;
-        /// <summary>Header other / lb applied to every product line.</summary>
-        private decimal SharedOther() => SalesOrderLineRow.ParseNumber(_other.Text);
+            _freightLbHost?.Visible == true ? SalesOrderLineRow.ParseNumber(_freight.Text) : 0;
+        /// <summary>Header other / lb (sum of per-pound extras) applied to every product line.</summary>
+        private decimal SharedOther() => _otherCharges?.PerPoundTotal() ?? 0;
 
         /// <summary>Push header per-lb costs onto every line and refresh order totals.</summary>
         private void RecalcLines()
@@ -1985,7 +2092,17 @@ namespace CastRightCatchInvManagement
         {
             // Fill the list once; the designer does not own these items.
             if (box.Items.Count == 0)
-                box.Items.AddRange(new object[] { "Open", "Pending", "Shipped", "Invoiced", "Paid", "Complete" });
+                box.Items.AddRange(new object[]
+                {
+                    "Open",
+                    "Ready to Invoice",
+                    "Closed",
+                    "Pending",
+                    "Shipped",
+                    "Invoiced",
+                    "Paid",
+                    "Complete"
+                });
 
             string pick = (value ?? "").Trim();
             // Blank status on a new ticket (or an old row) defaults to Open.

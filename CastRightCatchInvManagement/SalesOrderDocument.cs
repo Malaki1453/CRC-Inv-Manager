@@ -40,15 +40,21 @@ namespace CastRightCatchInvManagement
                 : DataFiles.CustomerWarehouses(customer);
             DateTime order = ParseDate(DataFiles.GetRecord(first, "Order Date")) ?? DateTime.Today;
             DateTime release = ParseDate(DataFiles.GetRecord(first, "Ship Date")) ?? order;
-            DateTime due = ParseDate(DataFiles.GetRecord(first, "Due Date"))
-                ?? ParseDate(DataFiles.GetRecord(first, DataFiles.PaymentTermColumn))
-                ?? DataFiles.DueDateFromTerms(order, customer == null ? "" : DataFiles.GetRecord(customer, "Terms"));
+            string payment = DataFiles.GetRecord(first, DataFiles.PaymentTermColumn);
+            if (payment.Length == 0 && customer != null)
+                payment = DataFiles.GetRecord(customer, "Terms");
+            DateTime due = DataFiles.TermDays(payment) is int days
+                ? release.AddDays(days)
+                : ParseDate(DataFiles.GetRecord(first, "Due Date")) ?? release;
             return new SalesOrderDraft
             {
                 SoNumber = DataFiles.GetRecord(first, "SO #"),
                 OrderDate = order,
                 ReleaseDate = release,
                 DueDate = due,
+                PaymentTerms = DataFiles.TermDays(payment) is int termDays
+                    ? termDays.ToString(CultureInfo.InvariantCulture)
+                    : payment,
                 CustomerCode = code,
                 CustomerName = name,
                 Address = ship,
@@ -139,12 +145,14 @@ namespace CastRightCatchInvManagement
             y += 10;
             g.Fill(36, y, 540, 16, Theme.Navy);
             g.Text(42, y + 11, "FREIGHT TERMS", 6.5f, true, Theme.Cream);
-            g.Text(280, y + 11, "PAYMENT TERM", 6.5f, true, Theme.Cream);
+            g.Text(220, y + 11, "PAYMENT TERM", 6.5f, true, Theme.Cream);
+            g.Text(360, y + 11, "DUE DATE", 6.5f, true, Theme.Cream);
 
             y += 16;
             g.Rect(36, y, 540, 18);
             g.Text(42, y + 13, draft.FreightTerms, 8, false, Theme.Ink);
-            g.Text(280, y + 13, draft.DueDate.ToString("MM/dd/yyyy"), 8, false, Theme.Ink);
+            g.Text(220, y + 13, draft.PaymentTerms, 8, false, Theme.Ink);
+            g.Text(360, y + 13, draft.DueDate.ToString("MM/dd/yyyy"), 8, false, Theme.Ink);
 
             y += 18;
             y += 12;

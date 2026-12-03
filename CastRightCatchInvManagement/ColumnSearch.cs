@@ -20,8 +20,18 @@ namespace CastRightCatchInvManagement
         private readonly Dictionary<int, TextBox> _boxes = new();
         private readonly Dictionary<int, DateRangeHost> _dates = new();
         private Control? _empty;
-        /// <summary>Table file base name used as the GridLayout prefs key.</summary>
+        /// <summary>Table file base name used for access, delete, and details.</summary>
         public string? FileBaseName { get; set; }
+        /// <summary>Optional GridLayout prefs key when this grid should not share the main table layout.</summary>
+        public string? LayoutKey { get; set; }
+        /// <summary>Column file names hidden on first visit (customer details omits Customer).</summary>
+        public string[]? HideByDefault { get; set; }
+        /// <summary>Extra columns shown on first visit even when they are not in the table summary set.</summary>
+        public string[]? ShowByDefault { get; set; }
+        /// <summary>False on compact history cards so leftover width stays empty instead of stretching every column.</summary>
+        public bool StretchColumns { get; set; } = true;
+        /// <summary>True when this grid stays visible without the idle search overlay (history cards).</summary>
+        public bool AlwaysShowTable { get; }
         /// <summary>True when at least one visible column is a date (Established, * At, *Date*).</summary>
         public bool HasDateColumns { get; private set; }
         public event Action? ColumnsReady;
@@ -33,13 +43,15 @@ namespace CastRightCatchInvManagement
         private ListSortDirection _sortDirection = ListSortDirection.Ascending;
         private bool _wired;
 
-        /// <summary>Attach filters to the grid; the table stays hidden until a search is typed.</summary>
-        public ColumnSearch(DataGridView grid, ColumnJumpPicker? jump = null)
+        /// <summary>Attach filters to the grid; the table stays hidden until a search is typed unless alwaysShow is true.</summary>
+        public ColumnSearch(DataGridView grid, ColumnJumpPicker? jump = null, bool alwaysShow = false)
         {
             _grid = grid;
             _jump = jump;
+            AlwaysShowTable = alwaysShow;
             Wire();
-            _grid.Visible = false;
+            if (!alwaysShow)
+                _grid.Visible = false;
         }
 
         /// <summary>Bind the idle placeholder that shows when no search or date filter is active.</summary>
@@ -97,6 +109,7 @@ namespace CastRightCatchInvManagement
             LayoutBoxes();
             Apply();
             SortByFirstColumnAscending();
+            Theme.EnsureColumnHeaders(_grid);
             Theme.FitAllColumns(_grid);
             RefreshJump();
             _grid.Refresh();
@@ -250,6 +263,15 @@ namespace CastRightCatchInvManagement
         /// <summary>Show the grid only after a search or date filter is set; otherwise show the idle placeholder.</summary>
         private void SyncTableVisible()
         {
+            // History-card invoice grids stay on screen so column filters and + work without a page search.
+            if (AlwaysShowTable)
+            {
+                _grid.Visible = true;
+                if (_empty != null)
+                    _empty.Visible = false;
+                return;
+            }
+
             bool show = _globalQuery.Length > 0 ||
                         _fromDate != null ||
                         _toDate != null ||
@@ -287,9 +309,12 @@ namespace CastRightCatchInvManagement
             _grid.Scroll += (_, _) => LayoutBoxes();
             _grid.SizeChanged += (_, _) =>
             {
-                Theme.StretchVisibleColumns(_grid);
+                Theme.EnsureColumnHeaders(_grid);
+                if (StretchColumns)
+                    Theme.StretchVisibleColumns(_grid);
                 LayoutBoxes();
             };
+            _grid.VisibleChanged += (_, _) => Theme.EnsureColumnHeaders(_grid);
             // Optional jump picker: subscribe so choosing a header scrolls this grid.
             if (_jump != null)
                 _jump.ColumnChosen += OnJumpChosen;
@@ -545,6 +570,22 @@ namespace CastRightCatchInvManagement
             SortBy(first, ListSortDirection.Ascending);
         }
 
+        /// <summary>Category column on Banking, or -1 when this table does not pin uncategorized rows.</summary>
+        private int UncategorizedColumn()
+        {
+            if (!string.Equals(FileBaseName, DataFiles.BankTransactions, StringComparison.OrdinalIgnoreCase))
+                return -1;
+            foreach (DataGridViewColumn col in _grid.Columns)
+            {
+                string key = col.Tag as string ?? col.Name;
+                if (key.Equals(BankFeed.CategoryColumn, StringComparison.OrdinalIgnoreCase) ||
+                    col.HeaderText.Equals(BankFeed.CategoryColumn, StringComparison.OrdinalIgnoreCase))
+                    return col.Index;
+            }
+
+            return -1;
+        }
+
         /// <summary>Toggle asc/desc on the same column; a new column starts ascending.</summary>
         private void ToggleSort(int columnIndex)
         {
@@ -572,7 +613,7 @@ namespace CastRightCatchInvManagement
             _sortDirection = direction;
             try
             {
-                _grid.Sort(new FileSystemRowComparer(_grid, columnIndex, direction));
+                _grid.Sort(new FileSystemRowComparer(_grid, columnIndex, direction, UncategorizedColumn()));
             }
             // Sort throws when the grid is still binding or has no comparable rows yet.
             catch
@@ -786,12 +827,18 @@ namespace CastRightCatchInvManagement
             private readonly DataGridView _grid;
             private readonly int _column;
             private readonly int _direction;
+            private readonly int _uncategorizedColumn;
 
-            public FileSystemRowComparer(DataGridView grid, int column, ListSortDirection direction)
+            public FileSystemRowComparer(
+                DataGridView grid,
+                int column,
+                ListSortDirection direction,
+                int uncategorizedColumn = -1)
             {
                 _grid = grid;
                 _column = column;
                 _direction = direction == ListSortDirection.Ascending ? 1 : -1;
+                _uncategorizedColumn = uncategorizedColumn;
             }
 
             public int Compare(object? x, object? y)
@@ -802,9 +849,27 @@ namespace CastRightCatchInvManagement
                 if (row1 == null || row2 == null)
                     return 0;
 
+                int pin = PinUncategorized(row1, row2);
+                if (pin != 0)
+                    return pin;
+
                 string a = row1.Cells[_column].Value?.ToString() ?? "";
                 string b = row2.Cells[_column].Value?.ToString() ?? "";
                 return CompareValues(a, b) * _direction;
+            }
+
+            /// <summary>Not categorized stays above other Banking rows; sort direction does not flip this.</summary>
+            private int PinUncategorized(DataGridViewRow row1, DataGridViewRow row2)
+            {
+                if (_uncategorizedColumn < 0 ||
+                    _uncategorizedColumn >= row1.Cells.Count ||
+                    _uncategorizedColumn >= row2.Cells.Count)
+                    return 0;
+                bool a = BankCategories.IsUncategorized(row1.Cells[_uncategorizedColumn].Value?.ToString());
+                bool b = BankCategories.IsUncategorized(row2.Cells[_uncategorizedColumn].Value?.ToString());
+                if (a == b)
+                    return 0;
+                return a ? -1 : 1;
             }
 
             /// <summary>Prefer calendar order, then numeric money/qty, then natural string order.</summary>

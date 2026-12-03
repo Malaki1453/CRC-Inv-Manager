@@ -12,12 +12,13 @@ namespace CastRightCatchInvManagement
             Navigator.Register(AppPage.Invoicing, this);
             UiStyle.ApplyDataPage(this, "Invoices", lblTitle, btnUpload, dataGridView1);
             UiStyle.AddDataPageAction(this, "Import Invoice PDF", (_, _) => InvoicePdf.OpenImport());
+            UiStyle.AddIdleSearchAction(this, "Import Invoice PDF", (_, _) => InvoicePdf.OpenImport());
             UiStyle.BindRowEdit(
                 dataGridView1,
                 onEdit: null,
                 "Invoice",
                 "Edit",
-                ("Show PDF", ShowInvoicePdf),
+                ("Show PDF", record => UiStyle.ShowInvoicePdf(this, record)),
                 new UiStyle.RowAction(
                     "Receive Payment",
                     ReceivePayment,
@@ -37,38 +38,6 @@ namespace CastRightCatchInvManagement
         private void ReceivePayment(Dictionary<string, string> record)
         {
             ReceivePaymentForm.ShowFor(this, record);
-        }
-
-        /// <summary>Open the stored invoice PDF, or rebuild it from the invoice row if it is missing.</summary>
-        private void ShowInvoicePdf(Dictionary<string, string> record)
-        {
-            string invoiceNumber = DataFiles.GetRecord(record, "Invoice #").Trim();
-            // Received vendor invoices keep the stored file. Issued CRC invoices redraw so the lockup is current.
-            bool refresh = !DataFiles.IsReceivedInvoice(record);
-            DataFiles.ShowPdf(
-                DataFiles.PdfKindInvoice,
-                invoiceNumber,
-                "invoice " + invoiceNumber,
-                () =>
-                {
-                    var form = Navigator.Ensure<InvoicePdf>(AppPage.InvoicePdf);
-                    form.CreatePdfFromInvoice(record, error =>
-                    {
-                        // This page may have closed before the rebuild finished.
-                        if (IsDisposed)
-                            return;
-                        // Missing lines/customer: send the user to Create Invoice to finish it.
-                        if (error != null)
-                        {
-                            Navigator.GoTo(AppPage.InvoicePdf);
-                            ToastAlert.Error(this, error);
-                            return;
-                        }
-
-                        ToastAlert.Success(this, "Invoice " + invoiceNumber + " PDF was created.");
-                    });
-                },
-                refresh: refresh);
         }
     }
 }

@@ -106,6 +106,8 @@ namespace CastRightCatchInvManagement
                 total += InvoiceLineRow.ParseNumber(DataFiles.GetRecord(row, "Total Cost"));
             }
 
+            total += DataFiles.OtherChargesFlat(DataFiles.OtherCharges(first));
+
             float tableBottom = tableTop + max * rowH;
             g.Line(108, tableTop, 108, tableBottom);
             g.Line(314, tableTop, 314, tableBottom);
@@ -115,6 +117,13 @@ namespace CastRightCatchInvManagement
             g.Line(532, tableTop, 532, tableBottom);
 
             float ty = tableBottom + 10;
+            string extras = DataFiles.OtherChargesDisplay(first);
+            if (extras.Length > 0)
+            {
+                g.Text(36, ty + 12, "Other: " + extras, 8, false, Theme.Ink);
+                ty += 16;
+            }
+
             g.TextRight(414, ty + 12, "Total Volume", 8, true, Theme.Navy);
             g.Text(420, ty + 12, volume.ToString("0.###", CultureInfo.InvariantCulture), 8, false, Theme.Ink);
             g.TextRight(532, ty + 12, "Total Cost", 8, true, Theme.Navy);

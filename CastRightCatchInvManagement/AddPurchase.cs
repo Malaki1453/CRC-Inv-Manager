@@ -5,6 +5,7 @@ namespace CastRightCatchInvManagement
     /// <summary>
     /// New Purchase: one PO header and multiple product lines, like Create Invoice.
     /// Vendor code/name and item code fill the rest. Saves one purchases row per line.
+    /// Incoming vendor invoices import here; they do not become invoices.
     /// </summary>
     public partial class AddPurchase : Form, INavigationPage
     {
@@ -29,11 +30,11 @@ namespace CastRightCatchInvManagement
         private TextBox _overhead = null!;
         private TextBox _freight = null!;
         private TextBox _forwarderLb = null!;
-        private TextBox _other = null!;
+        private OtherChargesEditor _otherCharges = null!;
+        private CardPanel _headerCard = null!;
         private Panel _overheadHost = null!;
         private Panel _freightLbHost = null!;
         private Panel _forwarderLbHost = null!;
-        private Panel _otherHost = null!;
         private Panel _lineHost = null!;
         private Label _modeLabel = null!;
         private Label _totalVolume = null!;
@@ -54,9 +55,13 @@ namespace CastRightCatchInvManagement
         private LookupSuggest? _warehouseSuggest;
         private bool _editing;
         private string _editPo = "";
+        private byte[]? _importPdf;
+        private string _importName = "";
 
         /// <summary>Purchases row queued by OpenEdit until this page is shown.</summary>
         internal static Dictionary<string, string>? PendingEdit { get; set; }
+        /// <summary>Parsed vendor invoice queued by OpenImport until this page is shown.</summary>
+        internal static PurchaseInvoiceDraft? PendingImport { get; set; }
         /// <summary>True when OpenNew should wipe the last draft on the next show.</summary>
         internal static bool StartNew { get; set; }
 
@@ -79,6 +84,7 @@ namespace CastRightCatchInvManagement
             }
 
             PendingEdit = null;
+            PendingImport = null;
             StartNew = true;
             Navigator.GoTo(AppPage.AddPurchase);
         }
@@ -94,8 +100,32 @@ namespace CastRightCatchInvManagement
                 return;
             }
 
+            PendingImport = null;
             PendingEdit = record;
             StartNew = false;
+            Navigator.GoTo(AppPage.AddPurchase);
+        }
+
+        /// <summary>Pick an invoice PDF and send incoming files here, outgoing files to Create Invoice.</summary>
+        public static void OpenImport() =>
+            PurchaseInvoiceImport.RoutePicked(Form.ActiveForm);
+
+        /// <summary>Queue a vendor-invoice PDF on New Purchase after the user already confirmed it.</summary>
+        internal static void QueueImport(PurchaseInvoiceDraft draft)
+        {
+            if (!DataAccess.CanMutate(DataFiles.PurchaseSales))
+            {
+                MessageBox.Show(
+                    "This account can only view purchases.",
+                    "Import Invoice PDF",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Information);
+                return;
+            }
+
+            PendingEdit = null;
+            StartNew = false;
+            PendingImport = draft;
             Navigator.GoTo(AppPage.AddPurchase);
         }
 
@@ -108,8 +138,19 @@ namespace CastRightCatchInvManagement
             {
                 var record = PendingEdit;
                 PendingEdit = null;
+                PendingImport = null;
                 StartNew = false;
                 LoadOrder(record);
+                return;
+            }
+
+            // OpenImport queued a parsed vendor invoice for review on this page.
+            if (PendingImport != null)
+            {
+                var draft = PendingImport;
+                PendingImport = null;
+                StartNew = false;
+                ApplyImport(draft);
                 return;
             }
 
@@ -156,7 +197,8 @@ namespace CastRightCatchInvManagement
         /// <summary>PO header: vendor, dates, freight, and per-lb costs shared by every line.</summary>
         private CardPanel BuildHeader()
         {
-            var card = new CardPanel { Height = 268, Padding = new Padding(16, 10, 16, 10) };
+            _headerCard = new CardPanel { Height = 376, Padding = new Padding(16, 10, 16, 10) };
+            var card = _headerCard;
 
             _modeLabel = new Label
             {
@@ -168,10 +210,22 @@ namespace CastRightCatchInvManagement
             };
             card.Controls.Add(_modeLabel);
 
+            var import = new Button
+            {
+                Text = "Import Invoice PDF",
+                Size = new Size(160, 28),
+                Anchor = AnchorStyles.Top | AnchorStyles.Right
+            };
+            Theme.StyleNavyButton(import);
+            import.Click += (_, _) => ImportPdf();
+            card.Controls.Add(import);
+            import.Location = new Point(420, 6);
+            card.Resize += (_, _) =>
+                import.Location = new Point(Math.Max(220, card.Width - 180), 6);
+
             _po = AddField(card, "PO #", 20, 36, 130);
             _vendor = AddField(card, "VENDOR CODE", 164, 36, 160);
             _vendorName = AddField(card, "VENDOR", 338, 36, 250);
-            _location = AddField(card, "LOCATION", 602, 36, 170);
 
             _agreement = AddDate(card, "AGREEMENT DATE", 20, 86, 140);
             _expectedShip = AddDate(card, "EXPECTED SHIP DATE", 174, 86, 150);
@@ -184,15 +238,23 @@ namespace CastRightCatchInvManagement
             _arrival = AddDate(card, "ARRIVAL DATE", 154, 136, 120);
             _forwarder = AddField(card, "FORWARDER", 288, 136, 130);
             _logistics = AddField(card, "LOGISTICS", 432, 136, 130);
-            _freightCo = AddField(card, "FREIGHT CO", 576, 136, 120);
-            _freightTerms = AddCombo(card, "FREIGHT TERMS", 710, 136, 120);
+
+            _freightCo = AddField(card, "FREIGHT CO", 20, 186, 140);
+            _freightTerms = AddCombo(card, "FREIGHT TERMS", 174, 186, 130);
             _freightTerms.DropDownStyle = ComboBoxStyle.DropDownList;
             SelectFreightTerms(_freightTerms, "");
+            _freight = AddCostField(card, "FREIGHT / LB", 318, 186, 120, out _freightLbHost);
 
-            _other = AddCostField(card, "OTHER / LB", 20, 186, 110, out _otherHost);
-            _freight = AddCostField(card, "FREIGHT / LB", 154, 186, 120, out _freightLbHost);
-            _forwarderLb = AddCostField(card, "FORWARDER / LB", 288, 186, 130, out _forwarderLbHost);
-            _overhead = AddCostField(card, "OVERHEAD / LB", 432, 186, 120, out _overheadHost);
+            _location = AddField(card, "WAREHOUSE", 20, 236, 170);
+            _otherCharges = new OtherChargesEditor { Location = new Point(20, 286) };
+            _otherCharges.Changed += (_, _) =>
+            {
+                FitHeader();
+                RecalcLines();
+            };
+            card.Controls.Add(_otherCharges);
+            _forwarderLb = AddCostField(card, "FORWARDER / LB", 204, 236, 130, out _forwarderLbHost);
+            _overhead = AddCostField(card, "OVERHEAD / LB", 348, 236, 120, out _overheadHost);
 
             _vendorCodeSuggest = new LookupSuggest(_vendor, () => _vendorHits, codeFirst: true, ApplyVendorHit);
             _vendorNameSuggest = new LookupSuggest(_vendorName, () => _vendorHits, codeFirst: false, ApplyVendorHit);
@@ -200,7 +262,7 @@ namespace CastRightCatchInvManagement
             _logisticsSuggest = new LookupSuggest(_logistics, () => _logisticsHits, codeFirst: false, hit => ApplyNameHit(_logistics, hit));
             _freightSuggest = new LookupSuggest(_freightCo, () => _freightHits, codeFirst: false, hit => ApplyNameHit(_freightCo, hit));
             _warehouseSuggest = new LookupSuggest(_location, () => _warehouseHits, codeFirst: false, hit => ApplyNameHit(_location, hit));
-            foreach (var box in new[] { _overhead, _freight, _forwarderLb, _other })
+            foreach (var box in new[] { _overhead, _freight, _forwarderLb })
             {
                 MoneyFormat.BindInput(box);
                 box.TextChanged += (_, _) => RecalcLines();
@@ -258,12 +320,12 @@ namespace CastRightCatchInvManagement
                 DrawHeader(e.Graphics, "DESCRIPTION", slots.Description);
                 DrawHeader(e.Graphics, "COO", slots.Coo);
                 DrawHeader(e.Graphics, "EXPIRATION", slots.Expiration);
-                DrawHeader(e.Graphics, "PACK", slots.Pack);
-                DrawHeader(e.Graphics, "CS", slots.Cases);
-                DrawHeader(e.Graphics, "VOLUME", slots.Volume);
-                DrawHeader(e.Graphics, "PRICE / LB", slots.Price);
-                DrawHeader(e.Graphics, "TOTAL / LB", slots.TotalPerLb);
-                DrawHeader(e.Graphics, "TOTAL", slots.Total);
+                DrawHeader(e.Graphics, "PACK", slots.Pack, right: true);
+                DrawHeader(e.Graphics, "CS", slots.Cases, right: true);
+                DrawHeader(e.Graphics, "VOLUME", slots.Volume, right: true);
+                DrawHeader(e.Graphics, "PRICE / LB", slots.Price, right: true);
+                DrawHeader(e.Graphics, "TOTAL / LB", slots.TotalPerLb, right: true);
+                DrawHeader(e.Graphics, "TOTAL", slots.Total, right: true);
             };
 
             _lineHost = new Panel
@@ -466,8 +528,161 @@ namespace CastRightCatchInvManagement
                 cost += PurchaseLineRow.ParseNumber(line.TotalCost);
             }
 
+            cost += _otherCharges?.FlatTotal() ?? 0;
             _totalVolume.Text = volume.ToString("0.###", CultureInfo.InvariantCulture);
             _totalCost.Text = MoneyFormat.Display(cost);
+        }
+
+        /// <summary>Pick an invoice PDF on this page; outgoing files open Create Invoice instead.</summary>
+        private void ImportPdf()
+        {
+            var draft = PurchaseInvoiceImport.TryLoadPicked(this);
+            if (draft == null)
+                return;
+
+            bool? incoming = PurchaseInvoiceImport.AskIncoming(this, draft);
+            if (incoming == null)
+                return;
+            if (!PurchaseInvoiceImport.ConfirmBlank(this, draft, incoming.Value))
+                return;
+
+            // Invoices we issued belong on Create Invoice.
+            if (!incoming.Value)
+            {
+                InvoicePdf.QueueImport(draft);
+                return;
+            }
+
+            ApplyImport(draft);
+        }
+
+        /// <summary>Fill New Purchase from a vendor invoice we received.</summary>
+        private void ApplyImport(PurchaseInvoiceDraft draft)
+        {
+            // Issued invoices belong on Create Invoice.
+            if (draft.Incoming == false)
+            {
+                InvoicePdf.QueueImport(draft);
+                return;
+            }
+
+            ResetForm(keepVendor: false);
+            _importPdf = draft.Pdf;
+            _importName = draft.FileName;
+
+            string po = draft.Po.Trim();
+            if (po.Length > 0)
+                _po.Text = po;
+
+            FillImportedVendor(draft.VendorCode, draft.VendorName);
+            SetDate(_agreement, draft.InvoiceDate);
+            SetDate(_ship, draft.ShipDate ?? draft.InvoiceDate);
+            SetDate(_vendorDue, draft.DueDate);
+
+            var existing = po.Length > 0
+                ? DataFiles.FindPurchasesByPo(po)
+                : new List<Dictionary<string, string>>();
+            if (existing.Count > 0)
+                ApplyExistingPurchaseExtras(existing);
+
+            ClearLines();
+            foreach (var line in draft.Lines)
+            {
+                AddLine();
+                _lines[^1].FillFromLine(line);
+            }
+
+            if (_lines.Count == 0)
+                AddLine();
+            RecalcLines();
+
+            if (!draft.HasText)
+            {
+                ToastAlert.Success(this, "No text could be read. Fill the purchase, then Save Purchase to keep the PDF.");
+                return;
+            }
+
+            PurchaseInvoiceImport.WarnIfTotalsMismatch(this, draft);
+            ToastAlert.Success(
+                this,
+                _editing
+                    ? "Existing purchase loaded for edit from the vendor invoice. Review, then Save Changes."
+                    : "Vendor invoice loaded as a purchase order. Review, then Save Purchase.");
+        }
+
+        /// <summary>Match a parsed vendor to the catalog, or type the parsed code and name.</summary>
+        private void FillImportedVendor(string code, string name)
+        {
+            foreach (var hit in _vendorHits)
+            {
+                if (code.Length > 0 &&
+                    hit.Code.Equals(code, StringComparison.OrdinalIgnoreCase))
+                {
+                    ApplyVendorHit(hit);
+                    return;
+                }
+            }
+
+            foreach (var hit in _vendorHits)
+            {
+                if (name.Length > 0 &&
+                    hit.Name.Equals(name, StringComparison.OrdinalIgnoreCase))
+                {
+                    ApplyVendorHit(hit);
+                    return;
+                }
+            }
+
+            if (code.Length > 0)
+                _vendor.Text = code;
+            if (name.Length > 0)
+                _vendorName.Text = name;
+        }
+
+        /// <summary>Keep warehouse, freight, and status from the stored PO when the PDF did not name them.</summary>
+        private void ApplyExistingPurchaseExtras(List<Dictionary<string, string>> existing)
+        {
+            var first = existing[0];
+            string po = DataFiles.GetRecord(first, "PO #");
+            if (string.IsNullOrWhiteSpace(_location.Text))
+                _location.Text = DataFiles.GetRecord(first, "Location");
+            if (string.IsNullOrWhiteSpace(_forwarder.Text))
+                _forwarder.Text = DataFiles.GetRecord(first, "Forwarder");
+            if (string.IsNullOrWhiteSpace(_logistics.Text))
+                _logistics.Text = DataFiles.GetRecord(first, "Logistics");
+            if (string.IsNullOrWhiteSpace(_freightCo.Text))
+                _freightCo.Text = DataFiles.GetRecordAny(first, DataFiles.FreightCompanyColumn);
+            if (string.IsNullOrWhiteSpace(_freightTerms.Text))
+                SelectFreightTerms(_freightTerms, DataFiles.GetRecord(first, DataFiles.FreightTermsColumn));
+            if (string.IsNullOrWhiteSpace(_overhead.Text))
+                _overhead.Text = MoneyFormat.Display(DataFiles.GetRecord(first, "Overhead / LB"));
+            if (string.IsNullOrWhiteSpace(_freight.Text))
+                _freight.Text = MoneyFormat.Display(DataFiles.GetRecord(first, "Freight / LB"));
+            if (string.IsNullOrWhiteSpace(_forwarderLb.Text))
+                _forwarderLb.Text = MoneyFormat.Display(DataFiles.GetRecord(first, "Forwarder / LB"));
+            if (_otherCharges.Collect().Count == 0)
+                _otherCharges.Set(DataFiles.OtherCharges(first));
+            if (!_expectedShip.Checked)
+                SetDate(_expectedShip, DataFiles.GetRecord(first, "Expected Ship Date"));
+            if (!_vendorDue.Checked)
+                SetDate(_vendorDue, DataFiles.GetRecord(first, "Vendor Due Date"));
+            if (!_ship.Checked)
+                SetDate(_ship, DataFiles.GetRecord(first, "Ship Date"));
+            if (!_arrival.Checked)
+                SetDate(_arrival, DataFiles.GetRecord(first, "Arrival Date"));
+            SelectStatus(_status, DataFiles.GetRecord(first, "Status"));
+            SyncCostFields();
+
+            _editPo = po;
+            _loadedItems.Clear();
+            foreach (var row in existing)
+            {
+                string item = DataFiles.GetRecord(row, "Item Code").Trim();
+                if (item.Length > 0)
+                    _loadedItems.Add(item);
+            }
+
+            SetMode(true);
         }
 
         /// <summary>Insert or update one purchases row per product line, then refresh the PO PDF.</summary>
@@ -585,6 +800,18 @@ namespace CastRightCatchInvManagement
                 ToastAlert.Error(this, ex.Message);
             }
 
+            if (_importPdf is { Length: > 0 })
+            {
+                try
+                {
+                    PurchaseInvoiceImport.AttachToPo(po, _importName, _importPdf);
+                }
+                catch (Exception ex)
+                {
+                    ToastAlert.Error(this, ex.Message);
+                }
+            }
+
             ToastAlert.Success(this, last is { Queued: true }
                 ? last.Value.Message
                 : _editing ? "The purchase was updated." : "The purchase was saved.");
@@ -621,7 +848,8 @@ namespace CastRightCatchInvManagement
                 [DataFiles.FreightCompanyColumn] = _freightCo.Text.Trim(),
                 [DataFiles.FreightTermsColumn] = _freightTerms.Text.Trim(),
                 ["Forwarder / LB"] = MoneyFormat.Store(_forwarderLb.Text),
-                ["Other / LB"] = MoneyFormat.Store(_other.Text),
+                ["Other / LB"] = MoneyFormat.Store(_otherCharges.PerPoundTotal()),
+                [DataFiles.OtherChargesColumn] = DataFiles.FormatOtherCharges(_otherCharges.Collect()),
                 ["Total Cost / LB"] = MoneyFormat.Store(line.TotalPerLb),
                 ["Total Cost"] = MoneyFormat.Store(line.TotalCost),
                 ["Agreement Date"] = DateText(_agreement),
@@ -667,7 +895,7 @@ namespace CastRightCatchInvManagement
             _overhead.Text = MoneyFormat.Display(DataFiles.GetRecord(rows[0], "Overhead / LB"));
             _freight.Text = MoneyFormat.Display(DataFiles.GetRecord(rows[0], "Freight / LB"));
             _forwarderLb.Text = MoneyFormat.Display(DataFiles.GetRecord(rows[0], "Forwarder / LB"));
-            _other.Text = MoneyFormat.Display(DataFiles.GetRecord(rows[0], "Other / LB"));
+            _otherCharges.Set(DataFiles.OtherCharges(rows[0]));
             SyncCostFields();
 
             foreach (var row in rows)
@@ -694,13 +922,15 @@ namespace CastRightCatchInvManagement
             string freightCo = keepVendor ? _freightCo.Text.Trim() : "";
             string freightTerms = keepVendor ? _freightTerms.Text.Trim() : "";
 
+            _importPdf = null;
+            _importName = "";
             ClearLines();
             _loadedItems.Clear();
             _po.Text = DataFiles.NextPurchasePo();
             _overhead.Text = "";
             _freight.Text = "";
             _forwarderLb.Text = "";
-            _other.Text = "";
+            _otherCharges.Set(Array.Empty<DataFiles.OtherCharge>());
             _agreement.Value = DateTime.Today;
             _agreement.Checked = true;
             Uncheck(_expectedShip);
@@ -756,7 +986,11 @@ namespace CastRightCatchInvManagement
             _another.Visible = !editing;
         }
 
-        /// <summary>Show Freight / LB and Forwarder / LB only when those names are filled. Other / LB always stays.</summary>
+        /// <summary>
+        /// Freight / LB sits after Freight Terms when Freight Co is filled.
+        /// Warehouse stays on the last named row; Other sits under Warehouse.
+        /// Forwarder / LB and Overhead / LB follow Warehouse when they show.
+        /// </summary>
         private void SyncCostFields()
         {
             bool showFreight = _freightCo.Text.Trim().Length > 0;
@@ -772,25 +1006,44 @@ namespace CastRightCatchInvManagement
             _forwarderLbHost.Visible = showForwarder;
             _overheadHost.Visible = showOverhead;
 
-            int x = 20;
-            _otherHost.Location = new Point(x, 186);
-            x += _otherHost.Width + 14;
-            if (showFreight)
-            {
-                _freightLbHost.Location = new Point(x, 186);
-                x += _freightLbHost.Width + 14;
-            }
+            const int freightY = 186;
+            const int lastY = 236;
+            _freightLbHost.Location = new Point(_freightTerms.Right + 14, freightY);
 
+            int x = (_location.Parent?.Right ?? 190) + 14;
             if (showForwarder)
             {
-                _forwarderLbHost.Location = new Point(x, 186);
+                _forwarderLbHost.Location = new Point(x, lastY);
                 x += _forwarderLbHost.Width + 14;
             }
 
             if (showOverhead)
-                _overheadHost.Location = new Point(x, 186);
+                _overheadHost.Location = new Point(x, lastY);
 
+            if (_otherCharges != null)
+            {
+                int otherY = (_location.Parent?.Bottom ?? 278) + 8;
+                _otherCharges.Location = new Point(20, otherY);
+            }
+
+            FitHeader();
             RecalcLines();
+        }
+
+        /// <summary>Grow the header when Other extras add rows.</summary>
+        private void FitHeader()
+        {
+            if (_headerCard == null || _otherCharges == null)
+                return;
+            int bottom = 278;
+            bottom = Math.Max(bottom, _otherCharges.Bottom);
+            if (_forwarderLbHost.Visible)
+                bottom = Math.Max(bottom, _forwarderLbHost.Bottom);
+            if (_overheadHost.Visible)
+                bottom = Math.Max(bottom, _overheadHost.Bottom);
+            int height = Math.Max(376, bottom + 16);
+            if (_headerCard.Height != height)
+                _headerCard.Height = height;
         }
 
         private static bool HasCost(string text)
@@ -809,19 +1062,20 @@ namespace CastRightCatchInvManagement
         /// <summary>Header forwarder / lb applied to every product line.</summary>
         private decimal SharedForwarder() =>
             _forwarderLbHost.Visible ? PurchaseLineRow.ParseNumber(_forwarderLb.Text) : 0;
-        /// <summary>Header other / lb applied to every product line.</summary>
-        private decimal SharedOther() => PurchaseLineRow.ParseNumber(_other.Text);
+        /// <summary>Header other / lb (sum of per-pound extras) applied to every product line.</summary>
+        private decimal SharedOther() => _otherCharges?.PerPoundTotal() ?? 0;
 
         /// <summary>Paint a navy column caption into a line-header slot.</summary>
-        private static void DrawHeader(Graphics g, string text, Rectangle slot)
+        private static void DrawHeader(Graphics g, string text, Rectangle slot, bool right = false)
         {
+            var align = right ? TextFormatFlags.Right : TextFormatFlags.Left;
             TextRenderer.DrawText(
                 g,
                 text,
                 Theme.Caption,
                 new Rectangle(slot.X, 0, slot.Width, 28),
                 Theme.HeaderText,
-                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                align | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
         }
 
         /// <summary>Caption plus value label used for footer totals.</summary>
@@ -833,7 +1087,7 @@ namespace CastRightCatchInvManagement
             var value = new Label
             {
                 Location = new Point(x, y + 16),
-                Size = new Size(130, 26),
+                AutoSize = true,
                 Font = Theme.Body,
                 ForeColor = Theme.Ink,
                 TextAlign = ContentAlignment.MiddleLeft
@@ -932,6 +1186,15 @@ namespace CastRightCatchInvManagement
             {
                 picker.Checked = false;
             }
+        }
+
+        /// <summary>Check the picker when a parsed PDF date is present.</summary>
+        private static void SetDate(DateTimePicker picker, DateTime? date)
+        {
+            if (date == null)
+                return;
+            picker.Value = date.Value.Date;
+            picker.Checked = true;
         }
 
         /// <summary>Clear an optional date so it is not saved.</summary>

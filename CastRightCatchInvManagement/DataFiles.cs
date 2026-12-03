@@ -35,6 +35,10 @@ namespace CastRightCatchInvManagement
         public const string PdfKindSale = "sale";
         public const string RoutingNumber = "Routing Number";
         public const string AccountNumber = "Account Number";
+        public const string BankAccountsColumn = "Bank Accounts";
+        public const string OtherChargesColumn = "Other Charges Json";
+        public const string OtherChargePerPound = "Per pound";
+        public const string OtherChargeFlat = "Flat rate";
         public const string ShippingAddressColumn = "Shipping Address";
         public const string ShelfLifeMonthsColumn = "Shelf Life Months";
         public const string SaleByDateColumn = "Sale By Date";
@@ -790,16 +794,16 @@ namespace CastRightCatchInvManagement
             return baseName switch
             {
                 PurchaseSales =>
-                    "PO #,Vendor Code,Vendor,Location,Item Code,Description,COO,Pack Size,CS,Volume,Price Paid / LB,Overhead / LB,Freight / LB,Freight Company,Freight Terms,Forwarder / LB,Other / LB,Total Cost / LB,Total Cost,Agreement Date,Expected Ship Date,Vendor Due Date,Ship Date,Arrival Date,Forwarder,Logistics,Status,Sale By Date,Override Minimum Profit,Record Status",
+                    "PO #,Vendor Code,Vendor,Location,Item Code,Description,COO,Pack Size,CS,Volume,Price Paid / LB,Overhead / LB,Freight / LB,Freight Company,Freight Terms,Forwarder / LB,Other / LB,Other Charges Json,Total Cost / LB,Total Cost,Agreement Date,Expected Ship Date,Vendor Due Date,Ship Date,Arrival Date,Forwarder,Logistics,Status,Sale By Date,Override Minimum Profit,Record Status",
 
                 Sales =>
-                    "PO #,SO #,Customer Code,Customer,Item Code,Description,COO,Pack Size,CS,Volume,Sell Price / LB,Amount,Ship Date,Due Date,Invoice #,Paid,Status,Freight Company,Freight Terms,Payment Term,Overhead / LB,Freight / LB,Other / LB,Record Status",
+                    "PO #,SO #,Customer Code,Customer,Item Code,Description,COO,Pack Size,CS,Volume,Sell Price / LB,Amount,Ship Date,Due Date,Invoice #,Paid,Status,Freight Company,Freight Terms,Payment Term,Overhead / LB,Freight / LB,Other / LB,Other Charges Json,Record Status",
 
                 Customers =>
-                    "Code,Name,Company,Established,Terms,Credit Limit,Contact Name,Address,Shipping Address,Email,Phone,Current Balance,Notes,Description,Routing Number,Account Number,Record Status",
+                    "Code,Name,Company,Established,Terms,Credit Limit,Contact Name,Address,Shipping Address,Email,Phone,Current Balance,Notes,Description,Routing Number,Account Number,Bank Accounts,Record Status",
 
                 Vendors =>
-                    "Code,Name,Company,Type,Terms,Amount,Phone,Contact Name,Current Balance,Notes,Description,Finalized,Routing Number,Account Number,Record Status",
+                    "Code,Name,Company,Type,Terms,Amount,Phone,Contact Name,Current Balance,Notes,Description,Finalized,Routing Number,Account Number,Bank Accounts,Record Status",
 
                 ItemCodes =>
                     "Code,Description,COO,Farmed / Wild,Fresh / Frozen,Proc Country,Species,Scientific Name,Pack Size,Shelf Life Months,Minimum Profit,Record Status",
@@ -808,7 +812,7 @@ namespace CastRightCatchInvManagement
                     "Invoice #,Type,SO #,PO #,Customer Code,Customer,Vendor Code,Vendor,Ship Date,Due Date,Amount,Paid,Outstanding,Status,Payment Date,Payment Method,Invoice Date,Terms,Ship Via,Sales Rep,Sold To,Ship To,Discount,Freight,Freight Company,Tax,Tax Mode,Lines Json,Record Status",
 
                 BankTransactions =>
-                    "Date,Amount,Method,Reference,Invoice #,SO #,Customer Code,Notes,Record Status",
+                    "Date,Amount,Method,Reference,Invoice #,SO #,Customer Code,Notes,Status,Category,Record Status",
 
                 Debits =>
                     "Debit #,Date Submitted,Vendor Code,Vendor,PO #,Date Received,Date of Issue,Item Code,Description,Reason,LBS Received,Price / LB,Value,LBS Claimed,Claim Value,Claim %,Sales Rep,Vendor Approved,Notes,Record Status",
@@ -839,7 +843,7 @@ namespace CastRightCatchInvManagement
                 EnsureCustomerColumns();
             // Reading vendors: same schema backfill for vendor extra columns.
             if (baseName == Vendors)
-                EnsureFileColumns(Vendors, "Company", "Phone", "Current Balance", "Notes", "Description", RoutingNumber, AccountNumber);
+                EnsureFileColumns(Vendors, "Company", "Phone", "Current Balance", "Notes", "Description", RoutingNumber, AccountNumber, BankAccountsColumn);
             if (baseName == ItemCodes)
                 EnsureItemColumns();
             if (baseName == PurchaseSales)
@@ -879,7 +883,8 @@ namespace CastRightCatchInvManagement
                 "Notes",
                 "Description",
                 RoutingNumber,
-                AccountNumber);
+                AccountNumber,
+                BankAccountsColumn);
 
         /// <summary>One customer warehouse used as a Ship To choice.</summary>
         public readonly record struct CustomerWarehouse(string Name, string Address);
@@ -956,6 +961,249 @@ namespace CastRightCatchInvManagement
             }
 
             return list.Count == 0 ? "" : JsonSerializer.Serialize(list);
+        }
+
+        /// <summary>Bank account names stored on a customer or vendor for later payment matching.</summary>
+        public static List<string> PartyBankAccounts(Dictionary<string, string> record)
+        {
+            string raw = GetRecord(record, BankAccountsColumn).Trim();
+            var list = new List<string>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (raw.Length == 0)
+                return list;
+            if (raw.StartsWith('['))
+            {
+                try
+                {
+                    using var doc = JsonDocument.Parse(raw);
+                    if (doc.RootElement.ValueKind == JsonValueKind.Array)
+                    {
+                        foreach (var el in doc.RootElement.EnumerateArray())
+                        {
+                            string name = el.ValueKind == JsonValueKind.String
+                                ? (el.GetString() ?? "").Trim()
+                                : el.ValueKind == JsonValueKind.Object &&
+                                  el.TryGetProperty("Name", out var named)
+                                    ? (named.GetString() ?? "").Trim()
+                                    : "";
+                            if (name.Length == 0 || !seen.Add(name))
+                                continue;
+                            list.Add(name);
+                        }
+
+                        return list;
+                    }
+                }
+                catch
+                {
+                    // Corrupt JSON: treat the cell as a single typed name below.
+                }
+            }
+
+            foreach (var part in raw.Split(new[] { '\n', ',', ';' }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                string name = part.Trim();
+                if (name.Length == 0 || !seen.Add(name))
+                    continue;
+                list.Add(name);
+            }
+
+            return list;
+        }
+
+        /// <summary>JSON for Bank Accounts, or blank when the party has no names on file.</summary>
+        public static string FormatPartyBankAccounts(IEnumerable<string> names)
+        {
+            var list = new List<string>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var raw in names ?? Array.Empty<string>())
+            {
+                string name = (raw ?? "").Trim();
+                if (name.Length == 0 || !seen.Add(name))
+                    continue;
+                list.Add(name);
+            }
+
+            return list.Count == 0 ? "" : JsonSerializer.Serialize(list);
+        }
+
+        /// <summary>One extra charge on a sales order or purchase: name, amount, and per pound or flat.</summary>
+        public readonly record struct OtherCharge(string Name, string Amount, string Kind);
+
+        /// <summary>Other charges stored as JSON, or one legacy Other / LB per-pound row.</summary>
+        public static List<OtherCharge> OtherCharges(Dictionary<string, string> record)
+        {
+            var list = ParseOtherCharges(GetRecord(record, OtherChargesColumn));
+            if (list.Count > 0)
+                return list;
+            string legacy = GetRecord(record, "Other / LB");
+            if (!MoneyFormat.TryParse(legacy, out decimal amount) || amount == 0)
+                return list;
+            list.Add(new OtherCharge("Other", MoneyFormat.Store(amount), OtherChargePerPound));
+            return list;
+        }
+
+        /// <summary>JSON for Other charges, or blank when the list is empty.</summary>
+        public static string FormatOtherCharges(IEnumerable<OtherCharge> charges)
+        {
+            var list = new List<OtherCharge>();
+            foreach (var item in charges ?? Array.Empty<OtherCharge>())
+            {
+                if (!MoneyFormat.TryParse(item.Amount, out decimal amount) || amount == 0)
+                    continue;
+                list.Add(new OtherCharge(
+                    (item.Name ?? "").Trim(),
+                    MoneyFormat.Store(amount),
+                    NormalizeOtherChargeKind(item.Kind)));
+            }
+
+            return list.Count == 0 ? "" : JsonSerializer.Serialize(list);
+        }
+
+        /// <summary>Readable Other list for details and Review (Handling $0.10 / lb; Pallet $50.00 flat).</summary>
+        public static string OtherChargesDisplay(Dictionary<string, string> record)
+        {
+            var list = OtherCharges(record);
+            if (list.Count == 0)
+                return "";
+            return string.Join("; ", list.Select(OtherChargeLabel));
+        }
+
+        /// <summary>Sum of per-pound Other charges, used as the shared Other / LB on every product line.</summary>
+        public static decimal OtherChargesPerPound(IEnumerable<OtherCharge> charges)
+        {
+            decimal total = 0;
+            foreach (var item in charges ?? Array.Empty<OtherCharge>())
+            {
+                if (!IsOtherChargePerPound(item.Kind))
+                    continue;
+                if (MoneyFormat.TryParse(item.Amount, out decimal amount))
+                    total += amount;
+            }
+
+            return total;
+        }
+
+        /// <summary>Sum of flat Other charges, added once to the order total.</summary>
+        public static decimal OtherChargesFlat(IEnumerable<OtherCharge> charges)
+        {
+            decimal total = 0;
+            foreach (var item in charges ?? Array.Empty<OtherCharge>())
+            {
+                if (IsOtherChargePerPound(item.Kind))
+                    continue;
+                if (MoneyFormat.TryParse(item.Amount, out decimal amount))
+                    total += amount;
+            }
+
+            return total;
+        }
+
+        /// <summary>True when this extra is a per-pound rate (default).</summary>
+        public static bool IsOtherChargePerPound(string? kind) =>
+            NormalizeOtherChargeKind(kind) == OtherChargePerPound;
+
+        /// <summary>Per pound or Flat rate; anything else is treated as per pound.</summary>
+        public static string NormalizeOtherChargeKind(string? kind)
+        {
+            string text = (kind ?? "").Trim();
+            if (text.Contains("flat", StringComparison.OrdinalIgnoreCase))
+                return OtherChargeFlat;
+            return OtherChargePerPound;
+        }
+
+        private static List<OtherCharge> ParseOtherCharges(string? raw)
+        {
+            var list = new List<OtherCharge>();
+            raw = (raw ?? "").Trim();
+            if (raw.Length == 0)
+                return list;
+            try
+            {
+                using var doc = JsonDocument.Parse(raw);
+                if (doc.RootElement.ValueKind != JsonValueKind.Array)
+                    return list;
+                foreach (var el in doc.RootElement.EnumerateArray())
+                {
+                    if (el.ValueKind != JsonValueKind.Object)
+                        continue;
+                    string name = JsonText(el, "Name");
+                    string amount = JsonText(el, "Amount");
+                    string kind = NormalizeOtherChargeKind(JsonText(el, "Kind"));
+                    if (!MoneyFormat.TryParse(amount, out decimal parsed) || parsed == 0)
+                        continue;
+                    list.Add(new OtherCharge(name, MoneyFormat.Store(parsed), kind));
+                }
+            }
+            catch
+            {
+                // Corrupt JSON is treated as no extras; legacy Other / LB still applies.
+            }
+
+            return list;
+        }
+
+        private static string JsonText(JsonElement el, string name)
+        {
+            if (!el.TryGetProperty(name, out var prop))
+                return "";
+            return prop.ValueKind == JsonValueKind.String ? prop.GetString() ?? "" : prop.ToString();
+        }
+
+        private static string OtherChargeLabel(OtherCharge item)
+        {
+            string name = item.Name.Trim();
+            if (name.Length == 0)
+                name = "Other";
+            string price = MoneyFormat.Display(item.Amount);
+            return IsOtherChargePerPound(item.Kind)
+                ? name + " " + price + " / lb"
+                : name + " " + price + " flat";
+        }
+
+        /// <summary>Comma-separated account names for the customer/vendor history view.</summary>
+        public static string PartyBankAccountDisplay(Dictionary<string, string> record)
+        {
+            var names = PartyBankAccounts(record);
+            return names.Count == 0 ? "" : string.Join(", ", names);
+        }
+
+        /// <summary>Bank account names stored on the invoice's customer (issued) or vendor (received).</summary>
+        public static List<string> PartyBankAccountsForInvoice(Dictionary<string, string> invoice)
+        {
+            var party = PartyRecordForInvoice(invoice);
+            return party == null ? new List<string>() : PartyBankAccounts(party);
+        }
+
+        /// <summary>
+        /// True when this statement's Account or memo contains one of the party's stored
+        /// bank-account names (the names as they appear on statements).
+        /// </summary>
+        public static bool BankLineMatchesPartyAccounts(
+            Dictionary<string, string> row,
+            IReadOnlyList<string> names)
+        {
+            if (names == null || names.Count == 0)
+                return false;
+
+            string account = GetRecord(row, "Account").Trim();
+            string memo = GetRecordAny(row, "Description", "Notes", "Reference").Trim();
+            foreach (var raw in names)
+            {
+                string name = (raw ?? "").Trim();
+                // One-character names would match almost every memo.
+                if (name.Length < 2)
+                    continue;
+                if (account.Length > 0 &&
+                    (account.Equals(name, StringComparison.OrdinalIgnoreCase) ||
+                     account.IndexOf(name, StringComparison.OrdinalIgnoreCase) >= 0))
+                    return true;
+                if (memo.Length > 0 &&
+                    memo.IndexOf(name, StringComparison.OrdinalIgnoreCase) >= 0)
+                    return true;
+            }
+
+            return false;
         }
 
         /// <summary>Name plus address lines for the customer history view.</summary>
@@ -1228,6 +1476,31 @@ namespace CastRightCatchInvManagement
             return string.Join(Environment.NewLine, lines);
         }
 
+        /// <summary>
+        /// Stamp Status to Sent after Outlook actually sends the invoice PDF.
+        /// Paid and other closed statuses stay; this write is live (same as payment stamps).
+        /// </summary>
+        internal static void MarkInvoiceSent(string? invoiceNumber)
+        {
+            string number = (invoiceNumber ?? "").Trim();
+            if (number.Length == 0 || !HasStore())
+                return;
+
+            UpdateRecords(
+                Invoices,
+                row => GetRecord(row, "Invoice #").Trim()
+                    .Equals(number, StringComparison.OrdinalIgnoreCase),
+                row =>
+                {
+                    string status = GetRecord(row, "Status").Trim();
+                    if (status.Equals("Paid", StringComparison.OrdinalIgnoreCase) ||
+                        status.Equals("Sent", StringComparison.OrdinalIgnoreCase) ||
+                        InvoiceIsClosed(row))
+                        return;
+                    row["Status"] = "Sent";
+                });
+        }
+
         /// <summary>True when status is paid/closed/complete/settled, or outstanding is zero on a billed invoice.</summary>
         internal static bool InvoiceIsClosed(Dictionary<string, string> invoice)
         {
@@ -1418,6 +1691,54 @@ namespace CastRightCatchInvManagement
             return MutateResult.Saved();
         }
 
+        /// <summary>Write Category on one bank line. Blank becomes Not categorized.</summary>
+        public static MutateResult SetBankCategory(Dictionary<string, string> row, string? category)
+        {
+            BankFeed.EnsureSchema();
+            if (!DataAccess.CanMutate(BankTransactions))
+                return MutateResult.Deny("This account can only view that table.");
+
+            string value = BankCategories.Display(category);
+            string id = BankFeed.RowIdentity(row);
+            if (id.Length == 0)
+                return MutateResult.Deny("That statement could not be updated.");
+
+            int updated = UpdateRecords(
+                BankTransactions,
+                candidate => BankFeed.RowIdentity(candidate).Equals(id, StringComparison.OrdinalIgnoreCase),
+                candidate => candidate[BankFeed.CategoryColumn] = value);
+            if (updated == 0)
+                return MutateResult.Deny("That statement could not be updated.");
+            return MutateResult.Saved();
+        }
+
+        /// <summary>Rewrite stored Category after an Admin rename so old names do not linger.</summary>
+        public static void RenameBankCategory(string oldName, string newName)
+        {
+            string from = (oldName ?? "").Trim();
+            string to = BankCategories.Display(newName);
+            if (from.Length == 0 || from.Equals(to, StringComparison.OrdinalIgnoreCase))
+                return;
+            BankFeed.EnsureSchema();
+            UpdateRecords(
+                BankTransactions,
+                row => GetRecord(row, BankFeed.CategoryColumn).Equals(from, StringComparison.OrdinalIgnoreCase),
+                row => row[BankFeed.CategoryColumn] = to);
+        }
+
+        /// <summary>Deleted catalog name: those lines become Not categorized and return to the top of Banking.</summary>
+        public static void ClearBankCategory(string name)
+        {
+            string from = (name ?? "").Trim();
+            if (from.Length == 0 || BankCategories.IsBuiltIn(from))
+                return;
+            BankFeed.EnsureSchema();
+            UpdateRecords(
+                BankTransactions,
+                row => GetRecord(row, BankFeed.CategoryColumn).Equals(from, StringComparison.OrdinalIgnoreCase),
+                row => row[BankFeed.CategoryColumn] = BankCategories.Uncategorized);
+        }
+
         /// <summary>
         /// Remove this invoice's share from one statement line and rewrite Paid / Outstanding
         /// from whatever is still allocated. A line with no invoices left is untagged so it
@@ -1596,13 +1917,56 @@ namespace CastRightCatchInvManagement
             return "";
         }
 
-        /// <summary>Start date plus NET days from terms. Defaults to 15 when terms has no number.</summary>
+        /// <summary>Customer (issued) or vendor (received) master row for this invoice, or null.</summary>
+        internal static Dictionary<string, string>? PartyRecordForInvoice(Dictionary<string, string> invoice)
+        {
+            bool vendor = IsReceivedInvoice(invoice);
+            string code = PartyCodeFromInvoice(invoice, vendor);
+            string name = vendor
+                ? GetRecord(invoice, "Vendor")
+                : GetRecordAny(invoice, "Customer", "Customer Name");
+            // Invoice has no party identity: bank-account names cannot be looked up.
+            if (code.Length == 0 && name.Length == 0)
+                return null;
+
+            Dictionary<string, string>? byName = null;
+            foreach (var record in ReadRecords(vendor ? Vendors : Customers))
+            {
+                string recCode = GetRecord(record, "Code").Trim();
+                // Codes are unique; a code hit is the party even when names differ.
+                if (code.Length > 0 && recCode.Equals(code, StringComparison.OrdinalIgnoreCase))
+                    return record;
+                if (byName == null &&
+                    (vendor ? MatchesVendor(record, code, name) : MatchesCustomer(record, code, name)))
+                    byName = record;
+            }
+
+            return byName;
+        }
+
+        /// <summary>Days to pay from a Terms / Payment Term value such as 21 or NET 21; null when none.</summary>
+        public static int? TermDays(string? terms)
+        {
+            string text = (terms ?? "").Trim();
+            // A stored calendar date is not a day count; first digits would be the month.
+            if (text.IndexOfAny(new[] { '/', '-' }) >= 0 && DateTime.TryParse(text, out _))
+                return null;
+            var match = System.Text.RegularExpressions.Regex.Match(text, @"\d+");
+            if (match.Success && int.TryParse(match.Value, out int days) && days >= 0)
+                return days;
+            return null;
+        }
+
+        /// <summary>Due date is start plus the days in Terms; missing terms default to 15 for invoices.</summary>
         public static DateTime DueDateFromTerms(DateTime start, string? terms)
         {
-            var match = System.Text.RegularExpressions.Regex.Match(terms ?? "", @"\d+");
-            if (match.Success && int.TryParse(match.Value, out int days) && days >= 0)
-                return start.Date.AddDays(days);
-            return start.Date.AddDays(15);
+            return start.Date.AddDays(TermDays(terms) ?? 15);
+        }
+
+        /// <summary>Sales due date: ship date plus Payment Term days, or the ship date when days are blank.</summary>
+        public static DateTime DueDateFromShipAndTerms(DateTime ship, string? terms)
+        {
+            return ship.Date.AddDays(TermDays(terms) ?? 0);
         }
 
         /// <summary>True when Due Date parses and is before today; unparseable dates are not treated as late.</summary>
@@ -2058,7 +2422,12 @@ namespace CastRightCatchInvManagement
 
         /// <summary>Add purchase columns that older databases may not have yet.</summary>
         public static void EnsurePurchaseColumns() =>
-            EnsureFileColumns(PurchaseSales, SaleByDateColumn, OverrideMinimumProfitColumn, FreightTermsColumn);
+            EnsureFileColumns(
+                PurchaseSales,
+                SaleByDateColumn,
+                OverrideMinimumProfitColumn,
+                FreightTermsColumn,
+                OtherChargesColumn);
 
         /// <summary>Add sales columns that older databases may not have yet.</summary>
         public static void EnsureSalesColumns() =>
@@ -2069,7 +2438,8 @@ namespace CastRightCatchInvManagement
                 PaymentTermColumn,
                 "Overhead / LB",
                 "Freight / LB",
-                "Other / LB");
+                "Other / LB",
+                OtherChargesColumn);
 
         /// <summary>Stored item-codes column for product condition (Fresh, Frozen, PF).</summary>
         public const string ItemConditionColumn = "Fresh / Frozen";
@@ -2532,6 +2902,161 @@ namespace CastRightCatchInvManagement
             return false;
         }
 
+        /// <summary>
+        /// Issued invoice for this sale: SO # first, then customer PO.
+        /// Waiting-delete still counts until Review Accept removes the row.
+        /// </summary>
+        internal static Dictionary<string, string>? FindIssuedInvoiceForSale(Dictionary<string, string> sale)
+        {
+            string so = GetRecord(sale, "SO #").Trim();
+            if (so.Length > 0)
+            {
+                var invoice = FindInvoiceByOrder(so, received: false);
+                if (invoice != null)
+                    return invoice;
+            }
+
+            string po = SalePo(sale);
+            if (po.Length > 0 &&
+                !po.Equals(so, StringComparison.OrdinalIgnoreCase))
+                return FindInvoiceByOrder(po, received: false);
+
+            return null;
+        }
+
+        /// <summary>True when this sale already has an issued invoice, so Invoice / Add to Invoice stay off.</summary>
+        internal static bool SaleAlreadyInvoiced(Dictionary<string, string> sale) =>
+            FindIssuedInvoiceForSale(sale) != null;
+
+        internal const string SaleStatusOpen = "Open";
+        internal const string SaleStatusReadyToInvoice = "Ready to Invoice";
+        internal const string SaleStatusClosed = "Closed";
+
+        /// <summary>Status cell on a sales line (Open, Ready to Invoice, Closed, or a legacy value).</summary>
+        internal static string SaleStatusOf(Dictionary<string, string> sale) =>
+            GetRecord(sale, "Status").Trim();
+
+        /// <summary>True when Status is Closed (invoiced, or stamped Closed).</summary>
+        internal static bool SaleIsClosed(Dictionary<string, string> sale) =>
+            SaleStatusOf(sale).Equals(SaleStatusClosed, StringComparison.OrdinalIgnoreCase);
+
+        /// <summary>True when Edit sales order is allowed: Status is not Closed.</summary>
+        internal static bool SaleCanEdit(Dictionary<string, string> sale) =>
+            !SaleIsClosed(sale);
+
+        /// <summary>True when the sales order is Ready to Invoice, so Invoice / Add to Invoice can run.</summary>
+        internal static bool SaleIsReadyToInvoice(Dictionary<string, string> sale) =>
+            SaleStatusOf(sale).Equals(SaleStatusReadyToInvoice, StringComparison.OrdinalIgnoreCase);
+
+        /// <summary>True when Invoice / Add to Invoice should be enabled: ready, and no issued invoice yet.</summary>
+        internal static bool SaleCanInvoice(Dictionary<string, string> sale) =>
+            SaleIsReadyToInvoice(sale) && !SaleAlreadyInvoiced(sale);
+
+        /// <summary>
+        /// True when Ready to Invoice can still be set: no issued invoice, and Status is not already Ready.
+        /// Closed without an invoice can be marked Ready again so the order is not stuck.
+        /// </summary>
+        internal static bool SaleCanMarkReadyToInvoice(Dictionary<string, string> sale)
+        {
+            // An issued invoice already exists: Status will be Closed; do not mark Ready again.
+            if (SaleAlreadyInvoiced(sale))
+                return false;
+            return !SaleIsReadyToInvoice(sale);
+        }
+
+        /// <summary>Every visible sales line on this SO #, or the same customer PO when SO # is blank.</summary>
+        internal static List<Dictionary<string, string>> SalesLinesForOrder(Dictionary<string, string> sale)
+        {
+            string so = GetRecord(sale, "SO #").Trim();
+            if (so.Length > 0)
+                return FindSalesBySo(so);
+            return FindSalesByPo(SalePo(sale));
+        }
+
+        /// <summary>
+        /// Set Status on every line of this sales order. Confirm-first queues Review; sales Auto writes live.
+        /// Each line is a full-row MutateUpdate so missing columns are not blanked.
+        /// </summary>
+        internal static MutateResult SetSalesOrderStatus(Dictionary<string, string> sale, string status)
+        {
+            string next = (status ?? "").Trim();
+            // Status is blank: Open is the create default and the only safe fallback.
+            if (next.Length == 0)
+                next = SaleStatusOpen;
+
+            var lines = SalesLinesForOrder(sale);
+            // Lookup returned nothing: still update the clicked row so the button is not a no-op.
+            if (lines.Count == 0)
+                lines.Add(sale);
+
+            MutateResult last = MutateResult.Saved();
+            foreach (var line in lines)
+            {
+                var values = new Dictionary<string, string>(line, StringComparer.OrdinalIgnoreCase);
+                values["Status"] = next;
+                var identity = IdentityOf(Sales, line);
+                last = MutateUpdate(Sales, row => MatchesIdentity(identity, row), values);
+                // One line was denied: stop so the rest of the order is not half-updated.
+                if (!last.Ok)
+                    return last;
+            }
+
+            return last;
+        }
+
+        /// <summary>
+        /// Live Status stamp on every matching sales line (no Review). Used when an issued invoice
+        /// is actually saved or actually deleted.
+        /// </summary>
+        internal static int StampSalesOrderStatus(string? soNumber, string? customerPo, string status)
+        {
+            string so = (soNumber ?? "").Trim();
+            string po = NormalizePo(customerPo);
+            // Both keys blank: would stamp every sale with a blank SO and customer PO.
+            if (so.Length == 0 && po.Length == 0)
+                return 0;
+
+            string next = (status ?? "").Trim();
+            if (next.Length == 0)
+                next = SaleStatusOpen;
+
+            return UpdateRecords(Sales, record =>
+            {
+                string rowSo = GetRecord(record, "SO #").Trim();
+                // SO # was provided: stamp that order only, even when PO # also matches other sales.
+                if (so.Length > 0)
+                    return rowSo.Equals(so, StringComparison.OrdinalIgnoreCase);
+                return SalePo(record).Equals(po, StringComparison.OrdinalIgnoreCase);
+            }, record => record["Status"] = next);
+        }
+
+        /// <summary>Issued invoice is live: every sales line on that SO is Closed.</summary>
+        internal static void CloseSalesOrderFromInvoice(Dictionary<string, string> invoice)
+        {
+            // Vendor invoices do not close a customer sales order.
+            if (IsReceivedInvoice(invoice))
+                return;
+            StampSalesOrderStatus(
+                GetRecord(invoice, "SO #"),
+                GetRecord(invoice, "PO #"),
+                SaleStatusClosed);
+        }
+
+        /// <summary>
+        /// Issued invoice is actually gone: sales Status goes back to Ready to Invoice
+        /// so Invoice / Add to Invoice can run again.
+        /// </summary>
+        internal static void ReopenSalesOrderFromInvoice(Dictionary<string, string> invoice)
+        {
+            // Vendor invoices never stamped sales Closed.
+            if (IsReceivedInvoice(invoice))
+                return;
+            StampSalesOrderStatus(
+                GetRecord(invoice, "SO #"),
+                GetRecord(invoice, "PO #"),
+                SaleStatusReadyToInvoice);
+        }
+
         /// <summary>Issued invoice by SO #, or received invoice by PO # (falling back to SO #).</summary>
         internal static Dictionary<string, string>? FindInvoiceByOrder(string number, bool received)
         {
@@ -2646,6 +3171,9 @@ namespace CastRightCatchInvManagement
             // Insert/update was denied or failed: surface the access/error message instead of silently skipping.
             if (!result.Ok)
                 throw new InvalidOperationException(result.Message);
+            // Issued invoice is live (not waiting in Review): sales Status becomes Closed.
+            if (!result.Queued && !draft.Received)
+                CloseSalesOrderFromInvoice(values);
             return result;
         }
 
@@ -3606,10 +4134,14 @@ namespace CastRightCatchInvManagement
             // Identity never matched: report missing rather than claiming deleted.
             if (!found)
                 return MutateResult.Deny("Could not find that record to delete.");
-            // The invoice is actually gone (not waiting in Review): drop its payment matches.
+            // The invoice is actually gone (not waiting in Review): drop its payment matches
+            // and put the sales order back to Ready to Invoice.
             if (!gate.Queued &&
                 baseName.Equals(Invoices, StringComparison.OrdinalIgnoreCase))
+            {
                 ReleaseInvoicePayments(GetRecord(record, "Invoice #"));
+                ReopenSalesOrderFromInvoice(record);
+            }
             NotifyDataChanged();
             return gate.Queued ? MutateResult.QueuedForReview() : MutateResult.Saved();
         }
@@ -3761,17 +4293,23 @@ namespace CastRightCatchInvManagement
                         row => MatchesPendingTarget(table, match, before, after, row),
                         after,
                         unrestricted: true);
+                    // Issued invoice is now live: close the sales order even when create waited in Review.
+                    if (table.Equals(Invoices, StringComparison.OrdinalIgnoreCase))
+                        CloseSalesOrderFromInvoice(after);
                 }
                 // Pending is a delete: remove the live row now that review accepted it.
                 else if (action.Equals("delete", StringComparison.OrdinalIgnoreCase))
                 {
-                    // Invoice is gone: unmatch its bank lines before the row disappears.
+                    // Invoice is gone: unmatch its bank lines before the row disappears,
+                    // and put the sales order back to Ready to Invoice.
                     if (table.Equals(Invoices, StringComparison.OrdinalIgnoreCase))
                     {
                         string number = GetRecord(before, "Invoice #").Trim();
                         if (number.Length == 0)
                             number = GetRecord(match, "Invoice #").Trim();
                         ReleaseInvoicePayments(number);
+                        var source = before.Count > 0 ? before : match;
+                        ReopenSalesOrderFromInvoice(source);
                     }
 
                     long rowId = PendingStoredRowId(pending);
@@ -4087,7 +4625,8 @@ namespace CastRightCatchInvManagement
                 key.Equals("Notes", StringComparison.OrdinalIgnoreCase) ||
                 key.Equals("Description", StringComparison.OrdinalIgnoreCase))
                 return true;
-            if (key.Equals(InvoiceLinesColumn, StringComparison.OrdinalIgnoreCase))
+            if (key.Equals(InvoiceLinesColumn, StringComparison.OrdinalIgnoreCase) ||
+                key.Equals(OtherChargesColumn, StringComparison.OrdinalIgnoreCase))
                 return false;
             if (key.Equals(BankFeed.AllocationsColumn, StringComparison.OrdinalIgnoreCase))
                 return true;
@@ -4103,6 +4642,16 @@ namespace CastRightCatchInvManagement
                 return MaskAccountNumber(value);
             if (key.Equals(InvoiceLinesColumn, StringComparison.OrdinalIgnoreCase))
                 value = FormatInvoiceLines(value);
+            if (key.Equals(OtherChargesColumn, StringComparison.OrdinalIgnoreCase))
+            {
+                var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                {
+                    [OtherChargesColumn] = value
+                };
+                string shown = OtherChargesDisplay(map);
+                if (shown.Length > 0)
+                    value = shown;
+            }
             if (value.Length > 40)
                 return value[..37] + "…";
             return value;
@@ -4252,7 +4801,7 @@ namespace CastRightCatchInvManagement
                     "PO #", "Vendor Code", "Vendor", "Item Code", "Description", "COO",
                     SaleByDateColumn, "Pack Size", "CS", "Volume", "Price Paid / LB", "Location",
                     "Agreement Date", "Ship Date", "Arrival Date", "Status",
-                    FreightCompanyColumn, FreightTermsColumn
+                    FreightCompanyColumn, FreightTermsColumn, OtherChargesColumn
                 };
             if (table.Equals(Sales, StringComparison.OrdinalIgnoreCase))
                 return new[]
@@ -4260,7 +4809,7 @@ namespace CastRightCatchInvManagement
                     "SO #", "PO #", "Invoice #", "Customer Code", "Customer", "Item Code", "Description",
                     "COO", "Pack Size", "CS", "Volume", "Sell Price / LB", "Amount", "Ship Date", "Status",
                     FreightCompanyColumn, FreightTermsColumn, PaymentTermColumn,
-                    "Overhead / LB", "Freight / LB", "Other / LB"
+                    "Overhead / LB", "Freight / LB", OtherChargesColumn
                 };
             if (table.Equals(Invoices, StringComparison.OrdinalIgnoreCase))
                 return new[]
@@ -4277,7 +4826,8 @@ namespace CastRightCatchInvManagement
         {
             if (key.Equals(RecordStatus, StringComparison.OrdinalIgnoreCase))
                 return true;
-            if (key.Equals(InvoiceLinesColumn, StringComparison.OrdinalIgnoreCase))
+            if (key.Equals(InvoiceLinesColumn, StringComparison.OrdinalIgnoreCase) ||
+                key.Equals(OtherChargesColumn, StringComparison.OrdinalIgnoreCase))
                 return false;
             if (key.Equals(BankFeed.AllocationsColumn, StringComparison.OrdinalIgnoreCase))
                 return true;
@@ -4299,6 +4849,14 @@ namespace CastRightCatchInvManagement
                 return NormalizeItemCondition(value);
             if (key.Equals(InvoiceLinesColumn, StringComparison.OrdinalIgnoreCase))
                 return FormatInvoiceLines(value);
+            if (key.Equals(OtherChargesColumn, StringComparison.OrdinalIgnoreCase))
+            {
+                var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                {
+                    [OtherChargesColumn] = value
+                };
+                return OtherChargesDisplay(map);
+            }
             return value;
         }
 
@@ -4687,6 +5245,7 @@ namespace CastRightCatchInvManagement
                 },
                 Invoices => new[]
                 {
+                    "Invoice #",
                     "SO #",
                     "PO #",
                     "Record Status",
@@ -4696,12 +5255,15 @@ namespace CastRightCatchInvManagement
                     "Ship Date",
                     "Due Date",
                     "Status",
-                    "Paid"
+                    "Paid",
+                    "Outstanding"
                 },
                 BankTransactions => new[]
                 {
                     "Date",
                     "Record Status",
+                    "Status",
+                    "Category",
                     "Amount",
                     "Account",
                     "Description",
@@ -4781,18 +5343,21 @@ namespace CastRightCatchInvManagement
                     if (Theme.IsControlColumn(col))
                         continue;
 
-                    bool show = IsSummaryColumn(baseName ?? "", col.HeaderText);
-                    // Record Status column and the user is allowed to see it: waiting rows would be invisible without this column.
+                    bool show = IsSummaryColumn(baseName ?? "", col.HeaderText) ||
+                                ShownByDefault(grid, col.Tag as string ?? col.Name, col.HeaderText);
+                    string key = col.Tag as string ?? col.Name;
+                    // Customer/vendor details omit that party's name until the user adds the column.
+                    if (HiddenByDefault(grid, key, col.HeaderText))
+                        show = false;
+                    // Record Status stays on full table pages so waiting rows have a label.
+                    // History cards hide it by default; the waiting tint still shows.
                     if (IsRecordStatusColumn(col) &&
+                        !HiddenByDefault(grid, key, col.HeaderText) &&
                         (string.IsNullOrWhiteSpace(baseName) ||
                          !DataAccess.IsColumnHidden(baseName, RecordStatus)))
                         show = true;
-                    if (show)
-                    {
-                        string key = col.Tag as string ?? col.Name;
-                        if (key.Length > 0)
-                            summary.Add(key);
-                    }
+                    if (show && key.Length > 0)
+                        summary.Add(key);
                 }
 
                 GridLayout.ApplyNames(grid, summary);
@@ -4822,9 +5387,30 @@ namespace CastRightCatchInvManagement
                     // Warehouse list is JSON in Shipping Address; edit it on New Customer.
                     if (IsWarehouseListColumn(baseName, key))
                         col.Visible = false;
+                    // Party bank-account names are JSON; edit them on New Customer / New Vendor.
+                    if (IsPartyBankAccountsColumn(baseName, key))
+                        col.Visible = false;
                     // Split leftover is stored as JSON; Invoice # and party code are the visible fields.
                     if (IsBankAllocationsColumn(baseName, key))
                         col.Visible = false;
+                    // Other extras are the named list on New Purchase / Create Sales Order, not raw JSON.
+                    if (IsOtherChargesColumn(key))
+                        col.Visible = false;
+                    // Match status is how we read leftover vs fully applied; keep it on Banking.
+                    if (IsBankMatchStatusColumn(baseName, key) &&
+                        !DataAccess.IsColumnHidden(baseName, key) &&
+                        !DataAccess.IsColumnHidden(baseName, col.HeaderText))
+                        col.Visible = true;
+                    // Category is how uncategorized lines pin to the top; keep it on Banking.
+                    if (IsBankCategoryColumn(baseName, key) &&
+                        !DataAccess.IsColumnHidden(baseName, key) &&
+                        !DataAccess.IsColumnHidden(baseName, col.HeaderText))
+                        col.Visible = true;
+                    // Outstanding is remaining due; keep it on Invoices even if an older layout hid it.
+                    if (IsInvoiceOutstandingColumn(baseName, key) &&
+                        !DataAccess.IsColumnHidden(baseName, key) &&
+                        !DataAccess.IsColumnHidden(baseName, col.HeaderText))
+                        col.Visible = true;
                 }
             }
 
@@ -4832,6 +5418,63 @@ namespace CastRightCatchInvManagement
             // Grid has a ColumnSearch attached: refresh the search UI after column visibility changed.
             if (grid.Tag is ColumnSearch layout)
                 layout.NotifyColumnsChanged();
+        }
+
+        /// <summary>True when this embedded invoices grid hides the party name/code until the user adds it.</summary>
+        private static bool HiddenByDefault(DataGridView grid, string fileName, string display) =>
+            DefaultColumnListContains(grid, hidden: true, fileName, display);
+
+        /// <summary>True when a history-card grid should show a column that is not in the table summary set.</summary>
+        private static bool ShownByDefault(DataGridView grid, string fileName, string display) =>
+            DefaultColumnListContains(grid, hidden: false, fileName, display);
+
+        private static bool DefaultColumnListContains(
+            DataGridView grid,
+            bool hidden,
+            string fileName,
+            string display)
+        {
+            if (grid.Tag is not ColumnSearch search)
+                return false;
+            var names = hidden ? search.HideByDefault : search.ShowByDefault;
+            if (names == null)
+                return false;
+            foreach (var name in names)
+            {
+                if (name.Equals(fileName, StringComparison.OrdinalIgnoreCase) ||
+                    name.Equals(display, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+
+            return false;
+        }
+
+        /// <summary>True when this invoice belongs to the customer or vendor on a history card.</summary>
+        internal static bool InvoiceMatchesParty(
+            Dictionary<string, string> invoice,
+            bool vendor,
+            string code,
+            string name,
+            string company)
+        {
+            code = (code ?? "").Trim();
+            name = (name ?? "").Trim();
+            company = (company ?? "").Trim();
+            // New customer/vendor has no identity yet: do not list every invoice in the store.
+            if (code.Length == 0 && name.Length == 0 && company.Length == 0)
+                return false;
+            if (vendor)
+            {
+                return MatchesVendor(invoice, code, name) ||
+                       (company.Length > 0 &&
+                        !company.Equals(name, StringComparison.OrdinalIgnoreCase) &&
+                        MatchesVendor(invoice, code, company));
+            }
+
+            return MatchesCustomer(invoice, code, name) ||
+                   (company.Length > 0 &&
+                    !company.Equals(name, StringComparison.OrdinalIgnoreCase) &&
+                    MatchesCustomer(invoice, code, company));
         }
 
         /// <summary>True for the compact set of columns shown before the user customizes layout.</summary>
@@ -4843,8 +5486,8 @@ namespace CastRightCatchInvManagement
                 Sales => new[] { "SO #", "Record Status", "Status", "Ship Date", "Lot #" },
                 Customers => new[] { "Record Status", "Company", "DBA", "Phone", "Credit Limit", "Current Balance" },
                 Vendors => new[] { "Record Status", "Company", "DBA", "Phone", "Current Balance" },
-                Invoices => new[] { "SO #", "PO #", "Record Status", "Type", "Customer", "Vendor", "Ship Date", "Due Date", "Status", "Paid" },
-                BankTransactions => new[] { "Date", "Record Status", "Amount", "Account", "Description", "Invoice #" },
+                Invoices => new[] { "Invoice #", "SO #", "PO #", "Record Status", "Type", "Customer", "Vendor", "Ship Date", "Due Date", "Status", "Paid", "Outstanding" },
+                BankTransactions => new[] { "Date", "Record Status", "Status", "Category", "Amount", "Account", "Description", "Invoice #" },
                 _ => null
             };
             // This table has no compact summary set: show every column until the user customizes.
@@ -4877,11 +5520,43 @@ namespace CastRightCatchInvManagement
                    fileName.Equals(ShippingAddressColumn, StringComparison.OrdinalIgnoreCase);
         }
 
+        /// <summary>True for the customer/vendor bank-account name JSON.</summary>
+        internal static bool IsPartyBankAccountsColumn(string? baseName, string fileName)
+        {
+            return (baseName == Customers || baseName == Vendors) &&
+                   fileName.Equals(BankAccountsColumn, StringComparison.OrdinalIgnoreCase);
+        }
+
         /// <summary>True for the bank-line allocations JSON; leftover is applied through Receive Payment.</summary>
         internal static bool IsBankAllocationsColumn(string? baseName, string fileName)
         {
             return baseName == BankTransactions &&
                    fileName.Equals(BankFeed.AllocationsColumn, StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// <summary>True for the named Other extras JSON on purchases and sales.</summary>
+        internal static bool IsOtherChargesColumn(string fileName) =>
+            fileName.Equals(OtherChargesColumn, StringComparison.OrdinalIgnoreCase);
+
+        /// <summary>True for the computed match status on bank lines.</summary>
+        internal static bool IsBankMatchStatusColumn(string? baseName, string fileName)
+        {
+            return baseName == BankTransactions &&
+                   fileName.Equals(BankFeed.MatchStatusColumn, StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// <summary>True for the Admin-managed Category on bank lines.</summary>
+        internal static bool IsBankCategoryColumn(string? baseName, string fileName)
+        {
+            return baseName == BankTransactions &&
+                   fileName.Equals(BankFeed.CategoryColumn, StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// <summary>True for remaining-due Outstanding on invoices.</summary>
+        internal static bool IsInvoiceOutstandingColumn(string? baseName, string fileName)
+        {
+            return baseName == Invoices &&
+                   fileName.Equals("Outstanding", StringComparison.OrdinalIgnoreCase);
         }
 
         /// <summary>True when the column is Record Status.</summary>
@@ -4890,6 +5565,35 @@ namespace CastRightCatchInvManagement
             string key = col.Tag as string ?? col.Name;
             return key.Equals(RecordStatus, StringComparison.OrdinalIgnoreCase) ||
                    col.HeaderText.Equals(RecordStatus, StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// <summary>Yellow fill on Live Not categorized Banking rows. Waiting review tints stay as they are.</summary>
+        private static void StyleUncategorizedBankRow(DataGridViewRow row)
+        {
+            var grid = row.DataGridView;
+            if (grid == null)
+                return;
+            // Waiting add/edit/delete already painted their own fill.
+            if (row.DefaultCellStyle.BackColor != Color.Empty)
+                return;
+
+            string category = "";
+            foreach (DataGridViewColumn col in grid.Columns)
+            {
+                string key = col.Tag as string ?? col.Name;
+                if (!key.Equals(BankFeed.CategoryColumn, StringComparison.OrdinalIgnoreCase) &&
+                    !col.HeaderText.Equals(BankFeed.CategoryColumn, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                category = row.Cells[col.Index].Value?.ToString() ?? "";
+                break;
+            }
+
+            if (!BankCategories.IsUncategorized(category))
+                return;
+
+            row.DefaultCellStyle.BackColor = Theme.UncategorizedFill;
+            row.DefaultCellStyle.SelectionBackColor = Theme.GoldLight;
+            row.DefaultCellStyle.ForeColor = Theme.Navy;
         }
 
         /// <summary>Color waiting-add/edit/delete rows and bold the Record Status cell.</summary>
@@ -4989,7 +5693,17 @@ namespace CastRightCatchInvManagement
         }
 
         /// <summary>Rebuild grid columns and rows off the UI thread, with a faded spinner until apply finishes.</summary>
-        public static void FillGrid(DataGridView grid, string baseName)
+        public static void FillGrid(DataGridView grid, string baseName) =>
+            FillGrid(grid, baseName, include: null);
+
+        /// <summary>
+        /// Rebuild the grid. <paramref name="include"/> keeps a subset of rows (customer/vendor history).
+        /// Null include keeps every visible record.
+        /// </summary>
+        public static void FillGrid(
+            DataGridView grid,
+            string baseName,
+            Func<Dictionary<string, string>, bool>? include)
         {
             // DataPageHasIdleSearch is true when TableSearchStage._active is false (centered overlay).
             // Skip the worker + spinner until the user types or sets dates; SetActive(true) then
@@ -4999,25 +5713,30 @@ namespace CastRightCatchInvManagement
 
             GridLoadHost.Run(
                 grid,
-                token => PrepareGridFill(baseName, token),
+                token => PrepareGridFill(baseName, token, include),
                 data => ApplyGridFill(grid, baseName, data));
         }
 
         /// <summary>Read headers and row cells without touching the grid. Safe on a worker thread.</summary>
-        private static GridFillData PrepareGridFill(string baseName, CancellationToken token)
+        private static GridFillData PrepareGridFill(
+            string baseName,
+            CancellationToken token,
+            Func<Dictionary<string, string>, bool>? include)
         {
             // Reading customers: older DBs lack Address/Email/etc.; add those columns before the grid read.
             if (baseName == Customers)
                 EnsureCustomerColumns();
             // Reading vendors: same schema backfill for vendor extra columns.
             if (baseName == Vendors)
-                EnsureFileColumns(Vendors, "Company", "Phone", "Current Balance", "Notes", "Description", RoutingNumber, AccountNumber);
+                EnsureFileColumns(Vendors, "Company", "Phone", "Current Balance", "Notes", "Description", RoutingNumber, AccountNumber, BankAccountsColumn);
             if (baseName == ItemCodes)
                 EnsureItemColumns();
             if (baseName == PurchaseSales)
                 EnsurePurchaseColumns();
             if (baseName == Sales)
                 EnsureSalesColumns();
+            if (baseName == BankTransactions)
+                BankFeed.EnsureSchema();
 
             var data = new GridFillData();
             // No local folder, no live server session, or table/db missing: ApplyGridFill shows the empty-store hint.
@@ -5043,6 +5762,9 @@ namespace CastRightCatchInvManagement
             foreach (var record in records)
             {
                 token.ThrowIfCancellationRequested();
+                // Customer/vendor history passes include so other parties' invoices stay off this grid.
+                if (include != null && !include(record))
+                    continue;
                 var cells = new object[data.Order.Length];
                 string? owedText = null;
                 var owedMap = vendorOwed ?? customerOwed;
@@ -5080,13 +5802,65 @@ namespace CastRightCatchInvManagement
                     // This cell is Record Status: blank older rows should display Live, not empty.
                     if (header.Trim().Equals(RecordStatus, StringComparison.OrdinalIgnoreCase))
                         value = string.IsNullOrWhiteSpace(value) ? RecordLive : value.Trim();
+                    // Match status is computed from allocations so leftover and legacy Invoice # stay honest.
+                    if (baseName == BankTransactions &&
+                        header.Trim().Equals(BankFeed.MatchStatusColumn, StringComparison.OrdinalIgnoreCase))
+                        value = BankFeed.MatchStatus(record);
+                    // Blank Category on older lines displays as Not categorized so they pin to the top.
+                    if (baseName == BankTransactions &&
+                        header.Trim().Equals(BankFeed.CategoryColumn, StringComparison.OrdinalIgnoreCase))
+                        value = BankCategories.Display(value);
+                    // Outstanding is remaining due: paid/closed rows show 0 even if the stored cell is stale.
+                    if (baseName == Invoices &&
+                        header.Equals("Outstanding", StringComparison.OrdinalIgnoreCase))
+                    {
+                        decimal due = InvoiceIsClosed(record) ? 0m : InvoiceOutstanding(record);
+                        value = MoneyFormat.Plain(due);
+                    }
                     cells[n] = value;
                 }
 
                 data.Rows.Add((cells, StatusOf(record)));
             }
 
+            if (baseName == BankTransactions)
+                PinUncategorizedBankRows(data);
+
             return data;
+        }
+
+        /// <summary>Not categorized first, keeping the existing order inside each group.</summary>
+        private static void PinUncategorizedBankRows(GridFillData data)
+        {
+            int cat = -1;
+            for (int n = 0; n < data.Order.Length; n++)
+            {
+                int c = data.Order[n];
+                if (c < 0 || c >= data.Header.Length)
+                    continue;
+                if (!data.Header[c].Trim().Equals(BankFeed.CategoryColumn, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                cat = n;
+                break;
+            }
+
+            if (cat < 0)
+                return;
+
+            var top = new List<(object[] Cells, string Status)>();
+            var rest = new List<(object[] Cells, string Status)>();
+            foreach (var row in data.Rows)
+            {
+                string category = cat < row.Cells.Length ? row.Cells[cat]?.ToString() ?? "" : "";
+                if (BankCategories.IsUncategorized(category))
+                    top.Add(row);
+                else
+                    rest.Add(row);
+            }
+
+            data.Rows.Clear();
+            data.Rows.AddRange(top);
+            data.Rows.AddRange(rest);
         }
 
         /// <summary>Apply prepared columns and rows on the UI thread.</summary>
@@ -5113,7 +5887,11 @@ namespace CastRightCatchInvManagement
                     string display = DisplayColumnHeader(baseName, data.Header, fileName);
                     int index = grid.Columns.Add(fileName, display);
                     grid.Columns[index].Tag = fileName;
-                    grid.Columns[index].Visible = IsSummaryColumn(baseName, display);
+                    // Party invoice grids hide Customer or Vendor until the user adds that column.
+                    grid.Columns[index].Visible =
+                        (IsSummaryColumn(baseName, display) ||
+                         ShownByDefault(grid, fileName, display)) &&
+                        !HiddenByDefault(grid, fileName, display);
                 }
 
                 Theme.EnsureAddColumn(grid);
@@ -5121,7 +5899,11 @@ namespace CastRightCatchInvManagement
                     Theme.EnsureActionColumn(grid);
                 grid.CellFormatting -= MaskAccountCells;
                 grid.CellFormatting += MaskAccountCells;
-                GridLayout.Apply(grid, baseName);
+                string layout = baseName;
+                if (grid.Tag is ColumnSearch layoutSearch &&
+                    !string.IsNullOrWhiteSpace(layoutSearch.LayoutKey))
+                    layout = layoutSearch.LayoutKey;
+                GridLayout.Apply(grid, layout);
                 foreach (DataGridViewColumn col in grid.Columns)
                 {
                     // "+" and Receive Payment stay visible even when other columns are hidden.
@@ -5146,9 +5928,30 @@ namespace CastRightCatchInvManagement
                     // Warehouse list is JSON in Shipping Address; edit it on New Customer.
                     if (IsWarehouseListColumn(baseName, key))
                         col.Visible = false;
+                    // Party bank-account names are JSON; edit them on New Customer / New Vendor.
+                    if (IsPartyBankAccountsColumn(baseName, key))
+                        col.Visible = false;
                     // Split leftover is stored as JSON; Invoice # and party code are the visible fields.
                     if (IsBankAllocationsColumn(baseName, key))
                         col.Visible = false;
+                    // Other extras are the named list on New Purchase / Create Sales Order, not raw JSON.
+                    if (IsOtherChargesColumn(key))
+                        col.Visible = false;
+                    // Match status is how we read leftover vs fully applied; keep it on Banking.
+                    if (IsBankMatchStatusColumn(baseName, key) &&
+                        !DataAccess.IsColumnHidden(baseName, key) &&
+                        !DataAccess.IsColumnHidden(baseName, col.HeaderText))
+                        col.Visible = true;
+                    // Category is how uncategorized lines pin to the top; keep it on Banking.
+                    if (IsBankCategoryColumn(baseName, key) &&
+                        !DataAccess.IsColumnHidden(baseName, key) &&
+                        !DataAccess.IsColumnHidden(baseName, col.HeaderText))
+                        col.Visible = true;
+                    // Outstanding is remaining due; keep it on Invoices even if an older layout hid it.
+                    if (IsInvoiceOutstandingColumn(baseName, key) &&
+                        !DataAccess.IsColumnHidden(baseName, key) &&
+                        !DataAccess.IsColumnHidden(baseName, col.HeaderText))
+                        col.Visible = true;
                 }
 
                 // row is one prepared grid line: cell values in display order plus Record Status for coloring.
@@ -5156,6 +5959,8 @@ namespace CastRightCatchInvManagement
                 {
                     int rowIndex = grid.Rows.Add(row.Cells);
                     StyleRecordStatusRow(grid.Rows[rowIndex], row.Status);
+                    if (baseName == BankTransactions)
+                        StyleUncategorizedBankRow(grid.Rows[rowIndex]);
                 }
 
                 MarkReceivePaymentCells(grid, baseName);
@@ -5264,7 +6069,7 @@ namespace CastRightCatchInvManagement
                 EnsureCustomerColumns();
             // Importing vendors: same schema backfill for vendor extra columns.
             if (baseName == Vendors)
-                EnsureFileColumns(Vendors, "Company", "Phone", "Current Balance", "Notes", "Description", RoutingNumber, AccountNumber);
+                EnsureFileColumns(Vendors, "Company", "Phone", "Current Balance", "Notes", "Description", RoutingNumber, AccountNumber, BankAccountsColumn);
             // Importing items: pack size, shelf life, and minimum profit columns on older DBs.
             if (baseName == ItemCodes)
                 EnsureItemColumns();

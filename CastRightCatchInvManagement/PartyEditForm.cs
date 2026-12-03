@@ -1,6 +1,6 @@
 namespace CastRightCatchInvManagement
 {
-    /// <summary>Add or edit a customer or vendor. History tabs cover description, sales or purchases, and bank transactions.</summary>
+    /// <summary>Add or edit a customer or vendor. History tabs cover description, sales or purchases, invoices, and bank transactions.</summary>
     internal sealed class PartyEditForm : Form
     {
         private readonly bool _vendor;
@@ -425,6 +425,19 @@ namespace CastRightCatchInvManagement
                 [DataFiles.RoutingNumber] = DataFiles.DigitsOnly(_routing.Text),
                 [DataFiles.AccountNumber] = DataFiles.ResolveAccountNumber(_account.Text, _storedAccount)
             };
+            // This dialog does not edit Bank Accounts; keep names already on the row.
+            if (_originalCode.Length > 0)
+            {
+                foreach (var record in DataFiles.ReadAllRecords(baseName))
+                {
+                    if (!DataFiles.GetRecord(record, "Code")
+                            .Equals(_originalCode, StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    fields[DataFiles.BankAccountsColumn] =
+                        DataFiles.GetRecord(record, DataFiles.BankAccountsColumn);
+                    break;
+                }
+            }
 
             // Vendors store Type and computed current balance; customers store email/address/credit.
             if (_vendor)
@@ -548,7 +561,7 @@ namespace CastRightCatchInvManagement
                 Font = Theme.BodyBold,
                 Padding = new Point(14, 6),
                 SizeMode = TabSizeMode.Fixed,
-                ItemSize = new Size(168, 30),
+                ItemSize = new Size(128, 30),
                 DrawMode = TabDrawMode.OwnerDrawFixed
             };
             tabs.DrawItem += PaintHistoryTab;
@@ -574,6 +587,15 @@ namespace CastRightCatchInvManagement
             };
             lines.Dock = DockStyle.Fill;
             linesPage.Controls.Add(lines);
+
+            var invoicesPage = new TabPage("Invoices")
+            {
+                BackColor = Theme.Paper,
+                Padding = new Padding(8)
+            };
+            var invoiceHost = BuildInvoiceGridHost(vendor, record);
+            invoiceHost.Dock = DockStyle.Fill;
+            invoicesPage.Controls.Add(invoiceHost);
 
             var bank = MakeHistoryGrid();
             BankFeed.EnsurePartyColumns(bank, vendor);
@@ -611,6 +633,7 @@ namespace CastRightCatchInvManagement
 
             tabs.TabPages.Add(descPage);
             tabs.TabPages.Add(linesPage);
+            tabs.TabPages.Add(invoicesPage);
             tabs.TabPages.Add(bankPage);
             card.Controls.Add(tabs);
             return card;
@@ -756,6 +779,56 @@ namespace CastRightCatchInvManagement
             // Placeholder so the history tab is not a blank hole.
             if (grid.Rows.Count == 0)
                 grid.Rows.Add("No purchases yet", "", "", "", "");
+        }
+
+        /// <summary>
+        /// Invoices tab: same grid as Invoices (filters, + columns, Receive Payment),
+        /// limited to this customer or vendor and without that party's name column.
+        /// </summary>
+        private static Control BuildInvoiceGridHost(bool vendor, Dictionary<string, string>? record)
+        {
+            var grid = MakeHistoryGrid();
+            grid.Dock = DockStyle.Fill;
+            var columnSearch = new ColumnSearch(grid, alwaysShow: true)
+            {
+                FileBaseName = DataFiles.Invoices,
+                LayoutKey = vendor ? "invoices_vendor_v2" : "invoices_customer_v2",
+                StretchColumns = false,
+                ShowByDefault = new[] { "Amount" },
+                HideByDefault = vendor
+                    ? new[]
+                    {
+                        "Vendor", "Vendor Code", "Customer", "Customer Code",
+                        "Record Status", "Status", "Paid"
+                    }
+                    : new[]
+                    {
+                        "Customer", "Customer Code", "Vendor", "Vendor Code",
+                        "Record Status", "Status", "Paid"
+                    }
+            };
+            grid.Tag = columnSearch;
+            GridLayout.Attach(grid);
+            UiStyle.BindHideColumnMenu(grid);
+            UiStyle.BindInvoiceGridActions(grid);
+
+            string code = record == null ? "" : DataFiles.GetRecord(record, "Code");
+            string name = record == null ? "" : DataFiles.PartyCompanyName(record);
+            string company = record == null ? "" : DataFiles.PartyDba(record);
+            void Load()
+            {
+                if (grid.IsDisposed)
+                    return;
+                DataFiles.FillGrid(
+                    grid,
+                    DataFiles.Invoices,
+                    invoice => DataFiles.InvoiceMatchesParty(invoice, vendor, code, name, company));
+            }
+
+            DataFiles.DataChanged += Load;
+            grid.Disposed += (_, _) => DataFiles.DataChanged -= Load;
+            Load();
+            return grid;
         }
 
         /// <summary>Titled card wrapping a field grid.</summary>

@@ -69,6 +69,7 @@ namespace CastRightCatchInvManagement
             if (IsDisposed)
                 return;
             Theme.FadeGrid(_grid, false);
+            Theme.EnsureColumnHeaders(_grid);
             _spinner.Visible = false;
         }
 

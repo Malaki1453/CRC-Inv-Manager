@@ -17,6 +17,10 @@ namespace CastRightCatchInvManagement
         private Panel? _invoiceSplit;
         private CardPanel? _invoiceFieldsCard;
         private Button? _receivePayment;
+        private Button? _invoiceSale;
+        private Button? _readyToInvoice;
+        private Button? _editSource;
+        private Label? _saleStatusValue;
         private string _itemCode = "";
         private string _itemDescription = "";
         private bool _itemFrozen;
@@ -1058,7 +1062,7 @@ namespace CastRightCatchInvManagement
         }
 
         /// <summary>Navy section bar plus a compact labeled field table, docked to the top.</summary>
-        private static CardPanel LabeledFieldsCard(
+        private CardPanel LabeledFieldsCard(
             string title,
             List<KeyValuePair<string, string>> fields,
             string captionTitle,
@@ -1076,7 +1080,7 @@ namespace CastRightCatchInvManagement
                 Dock = DockStyle.Fill,
                 Padding = new Padding(8, 6, 8, 6)
             };
-            var table = FieldTable(fields, captionTitle, columns, compact: true);
+            var table = FieldTable(fields, captionTitle, columns, compact: true, editCategory: false);
             table.Dock = DockStyle.Fill;
             body.Controls.Add(table);
             card.Controls.Add(body);
@@ -1244,7 +1248,7 @@ namespace CastRightCatchInvManagement
                 Padding = new Padding(12, 16, 12, 16)
             };
             var fields = OrderedFields(title, record);
-            var grid = FieldTable(fields, title, columns: 2, compact: false);
+            var grid = FieldTable(fields, title, columns: 2, compact: false, editCategory: IsBanking(title, _table));
             card.Controls.Add(grid);
             card.Height = Math.Max(200, 48 + ((fields.Count + 1) / 2) * 58);
             scroller.Resize += (_, _) =>
@@ -1371,7 +1375,7 @@ namespace CastRightCatchInvManagement
                     "Agreement Date", "Expected Ship Date", "Ship Date",
                     "Arrival Date", "Vendor Due Date",
                     "Forwarder", "Logistics", DataFiles.FreightCompanyColumn, DataFiles.FreightTermsColumn,
-                    "Overhead / LB", "Freight / LB", "Forwarder / LB", "Other / LB",
+                    "Overhead / LB", "Freight / LB", "Forwarder / LB", "Other",
                     DataFiles.RecordStatus
                 }
                 : new[]
@@ -1379,7 +1383,7 @@ namespace CastRightCatchInvManagement
                     "PO #", "SO #", "Status",
                     "Ship Date", "Due Date", DataFiles.PaymentTermColumn, "Invoice #",
                     "Paid", DataFiles.FreightCompanyColumn, DataFiles.FreightTermsColumn,
-                    "Overhead / LB", "Freight / LB", "Other / LB",
+                    "Overhead / LB", "Freight / LB", "Other",
                     DataFiles.RecordStatus
                 };
 
@@ -1390,9 +1394,19 @@ namespace CastRightCatchInvManagement
                 // Skip duplicate headings if the preferred list repeats a column.
                 if (!used.Add(key))
                     continue;
-                string value = key.Equals(DataFiles.RecordStatus, StringComparison.OrdinalIgnoreCase)
-                    ? DataFiles.StatusOf(record)
-                    : DataFiles.GetRecord(record, key);
+                string value;
+                if (key.Equals("Other", StringComparison.OrdinalIgnoreCase))
+                {
+                    value = DataFiles.OtherChargesDisplay(record);
+                    if (value.Length == 0)
+                        value = DataFiles.GetRecord(record, "Other / LB");
+                }
+                else if (key.Equals(DataFiles.RecordStatus, StringComparison.OrdinalIgnoreCase))
+                    value = DataFiles.StatusOf(record);
+                else
+                    value = DataFiles.GetRecord(record, key);
+                if (key.Equals("Other", StringComparison.OrdinalIgnoreCase) && value.Length == 0)
+                    continue;
                 list.Add(new KeyValuePair<string, string>(key, value));
             }
 
@@ -1499,11 +1513,12 @@ namespace CastRightCatchInvManagement
         }
 
         /// <summary>Lay out labeled cells in columns, giving wide fields such as Address a full row.</summary>
-        private static TableLayoutPanel FieldTable(
+        private TableLayoutPanel FieldTable(
             List<KeyValuePair<string, string>> fields,
             string title,
             int columns,
-            bool compact)
+            bool compact,
+            bool editCategory)
         {
             columns = Math.Max(1, columns);
             var grid = new TableLayoutPanel
@@ -1538,7 +1553,10 @@ namespace CastRightCatchInvManagement
                     grid.RowCount++;
                 }
 
-                var cell = FieldCell(DisplayCaption(title, pair.Key), pair.Value, compact);
+                Control cell = editCategory &&
+                               pair.Key.Equals(BankFeed.CategoryColumn, StringComparison.OrdinalIgnoreCase)
+                    ? CategoryComboCell(pair.Value)
+                    : FieldCell(DisplayCaption(title, pair.Key), pair.Value, compact, pair.Key);
                 grid.Controls.Add(cell, wide ? 0 : col, row);
                 // Wide fields (Address, Notes, …) span every column and consume a full row.
                 if (wide)
@@ -1630,18 +1648,17 @@ namespace CastRightCatchInvManagement
             };
             footer.Controls.Add(close);
 
-            Button? edit = null;
             string? editText = EditCaption();
             if (editText != null)
             {
-                edit = new Button
+                _editSource = new Button
                 {
                     Text = editText,
                     Size = new Size(150, 34)
                 };
-                Theme.StyleGoldButton(edit);
-                edit.Click += (_, _) => EditSource();
-                footer.Controls.Add(edit);
+                Theme.StyleGoldButton(_editSource);
+                _editSource.Click += (_, _) => EditSource();
+                footer.Controls.Add(_editSource);
             }
 
             if (IsInvoice(_heading, _table))
@@ -1662,14 +1679,48 @@ namespace CastRightCatchInvManagement
                 footer.Controls.Add(_receivePayment);
             }
 
+            if (IsSale(_heading, _table))
+            {
+                _readyToInvoice = new Button
+                {
+                    Text = "Ready to Invoice",
+                    Size = new Size(160, 34)
+                };
+                Theme.StyleGoldButton(_readyToInvoice);
+                _readyToInvoice.Click += (_, _) => MarkSaleReadyToInvoice();
+                footer.Controls.Add(_readyToInvoice);
+
+                _invoiceSale = new Button
+                {
+                    Text = "Invoice",
+                    Size = new Size(110, 34)
+                };
+                Theme.StyleGoldButton(_invoiceSale);
+                _invoiceSale.Click += (_, _) => InvoiceSale();
+                footer.Controls.Add(_invoiceSale);
+                RefreshSaleInvoiceButtons();
+            }
+
             footer.Resize += (_, _) =>
             {
                 close.Location = new Point(Math.Max(20, footer.Width - 130), 13);
                 int x = 20;
-                if (edit != null)
+                if (_editSource != null)
                 {
-                    edit.Location = new Point(x, 13);
-                    x = edit.Right + 12;
+                    _editSource.Location = new Point(x, 13);
+                    x = _editSource.Right + 12;
+                }
+
+                if (_readyToInvoice != null)
+                {
+                    _readyToInvoice.Location = new Point(x, 13);
+                    x = _readyToInvoice.Right + 12;
+                }
+
+                if (_invoiceSale != null)
+                {
+                    _invoiceSale.Location = new Point(x, 13);
+                    x = _invoiceSale.Right + 12;
                 }
 
                 if (_receivePayment != null)
@@ -1706,9 +1757,63 @@ namespace CastRightCatchInvManagement
             return null;
         }
 
+        /// <summary>
+        /// Fill Create Invoice from this sales order (same as right-click Add to Invoice), then close details.
+        /// </summary>
+        private void InvoiceSale()
+        {
+            if (!DataFiles.SaleCanInvoice(_sourceRecord))
+                return;
+
+            Sales.AddSaleRecordToInvoice(
+                _sourceRecord,
+                this,
+                stayOnPage: false,
+                onSuccess: Close);
+        }
+
+        /// <summary>Set Status to Ready to Invoice on every line of this sales order.</summary>
+        private void MarkSaleReadyToInvoice()
+        {
+            if (!DataAccess.CanMutate(DataFiles.Sales) ||
+                !DataFiles.SaleCanMarkReadyToInvoice(_sourceRecord))
+                return;
+
+            var result = DataFiles.SetSalesOrderStatus(_sourceRecord, DataFiles.SaleStatusReadyToInvoice);
+            if (!result.Ok)
+            {
+                ToastAlert.Error(this, result.Message);
+                return;
+            }
+
+            _sourceRecord["Status"] = DataFiles.SaleStatusReadyToInvoice;
+            if (_saleStatusValue != null)
+                _saleStatusValue.Text = DataFiles.SaleStatusReadyToInvoice;
+            RefreshSaleInvoiceButtons();
+            ToastAlert.Success(
+                this,
+                result.Queued ? result.Message : "Status is Ready to Invoice.");
+        }
+
+        /// <summary>Grey Ready to Invoice after it is set, Invoice until ready and uninvoiced, and Edit when Closed.</summary>
+        private void RefreshSaleInvoiceButtons()
+        {
+            if (_readyToInvoice != null)
+                _readyToInvoice.Enabled = DataAccess.CanMutate(DataFiles.Sales) &&
+                    DataFiles.SaleCanMarkReadyToInvoice(_sourceRecord);
+            if (_invoiceSale != null)
+                _invoiceSale.Enabled = DataFiles.SaleCanInvoice(_sourceRecord);
+            if (_editSource != null && IsSale(_heading, _table))
+                _editSource.Enabled = DataAccess.CanMutate(DataFiles.Sales) &&
+                    DataFiles.SaleCanEdit(_sourceRecord);
+        }
+
         /// <summary>Open the matching edit page and close this details window.</summary>
         private void EditSource()
         {
+            if (IsSale(_heading, _table) && !DataFiles.SaleCanEdit(_sourceRecord))
+                return;
+
             string? table = EditTable();
             if (table != null && !DataAccess.CanMutate(table))
             {
@@ -1740,11 +1845,60 @@ namespace CastRightCatchInvManagement
             if (title.Equals("Purchase", StringComparison.OrdinalIgnoreCase) &&
                 key.Equals("Description", StringComparison.OrdinalIgnoreCase))
                 return "Species";
+            if (title.Equals("Purchase", StringComparison.OrdinalIgnoreCase) &&
+                key.Equals("Location", StringComparison.OrdinalIgnoreCase))
+                return "Warehouse";
             return key;
         }
 
+        /// <summary>Banking Category dropdown; picking a name writes it onto the line.</summary>
+        private Panel CategoryComboCell(string current)
+        {
+            var cell = new Panel
+            {
+                Dock = DockStyle.Fill,
+                Margin = new Padding(12, 6, 12, 6),
+                Height = 44
+            };
+            var label = new Label
+            {
+                Text = BankFeed.CategoryColumn.ToUpperInvariant(),
+                Dock = DockStyle.Top,
+                Height = 16
+            };
+            Theme.StyleFieldLabel(label);
+            var box = new ComboBox
+            {
+                Dock = DockStyle.Fill,
+                DropDownStyle = ComboBoxStyle.DropDownList
+            };
+            Theme.StyleCombo(box);
+            bool canEdit = DataAccess.CanMutate(DataFiles.BankTransactions);
+            box.Enabled = canEdit;
+            BankCategories.FillCombo(box, current);
+            if (canEdit)
+            {
+                box.SelectedIndexChanged += (_, _) =>
+                {
+                    string pick = box.SelectedItem as string ?? BankCategories.Uncategorized;
+                    var result = DataFiles.SetBankCategory(_sourceRecord, pick);
+                    if (!result.Ok)
+                    {
+                        ToastAlert.Error(this, result.Message);
+                        return;
+                    }
+
+                    _sourceRecord[BankFeed.CategoryColumn] = BankCategories.Display(pick);
+                };
+            }
+
+            cell.Controls.Add(box);
+            cell.Controls.Add(label);
+            return cell;
+        }
+
         /// <summary>One caption-plus-value cell; blank values show an em dash.</summary>
-        private static Panel FieldCell(string caption, string value, bool compact = false)
+        private Panel FieldCell(string caption, string value, bool compact = false, string? fieldKey = null)
         {
             var cell = new Panel
             {
@@ -1766,6 +1920,10 @@ namespace CastRightCatchInvManagement
                 Font = Theme.Body,
                 ForeColor = Theme.Ink
             };
+            // Sales-order Status is updated in place after Ready to Invoice.
+            if (IsSale(_heading, _table) &&
+                (fieldKey ?? caption).Equals("Status", StringComparison.OrdinalIgnoreCase))
+                _saleStatusValue = box;
             cell.Controls.Add(box);
             cell.Controls.Add(label);
             return cell;
@@ -1808,6 +1966,13 @@ namespace CastRightCatchInvManagement
                     DataFiles.RecordStatus, "Invoice #", "Type", "Status", "Customer", "Vendor",
                     "Amount", "Paid", "Outstanding", "SO #", "PO #", "Due Date",
                     "Payment Date", "Payment Method", "Invoice Date"
+                }
+                : title.Equals("Banking", StringComparison.OrdinalIgnoreCase)
+                ? new[]
+                {
+                    DataFiles.RecordStatus, "Date", "Amount", BankFeed.MatchStatusColumn, BankFeed.CategoryColumn,
+                    "Account", "Description", "Invoice #", "SO #", "Customer Code", "Vendor Code",
+                    "Method", "Reference", "Type", "Notes"
                 }
                 : Array.Empty<string>();
 
@@ -1868,6 +2033,16 @@ namespace CastRightCatchInvManagement
                     DisplayField(key, value)));
             }
 
+            // Older bank rows omit Category; still show Not categorized so the dropdown is present.
+            if (title.Equals("Banking", StringComparison.OrdinalIgnoreCase) &&
+                used.Add(BankFeed.CategoryColumn))
+            {
+                TryGet(record, BankFeed.CategoryColumn, out var category);
+                list.Add(new KeyValuePair<string, string>(
+                    BankFeed.CategoryColumn,
+                    BankCategories.Display(category)));
+            }
+
             foreach (var pair in record)
             {
                 string key = pair.Key.Trim();
@@ -1880,12 +2055,23 @@ namespace CastRightCatchInvManagement
                 // Split leftover JSON is not a field to edit on a statement card.
                 if (key.Equals(BankFeed.AllocationsColumn, StringComparison.OrdinalIgnoreCase))
                     continue;
+                // Party bank-account names are edited on New Customer / New Vendor, not as raw JSON.
+                if (key.Equals(DataFiles.BankAccountsColumn, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                // Other extras are shown as the formatted Other list on the order header.
+                if (key.Equals(DataFiles.OtherChargesColumn, StringComparison.OrdinalIgnoreCase))
+                    continue;
                 // Invoice details show the prefer list plus statements; skip the JSON blob and extra columns.
                 if (invoiceCard)
                     continue;
+                string shown = pair.Value ?? "";
+                if (key.Equals(BankFeed.CategoryColumn, StringComparison.OrdinalIgnoreCase))
+                    shown = BankCategories.Display(shown);
+                if (key.Equals(BankFeed.MatchStatusColumn, StringComparison.OrdinalIgnoreCase))
+                    shown = BankFeed.MatchStatus(record);
                 list.Add(new KeyValuePair<string, string>(
                     partyCard ? DataFiles.DisplayPartyColumn(key) : key,
-                    DisplayField(key, pair.Value ?? "")));
+                    DisplayField(key, shown)));
             }
 
             return list;
@@ -1897,6 +2083,8 @@ namespace CastRightCatchInvManagement
             // Bank account numbers should not appear in full on a details card.
             if (key.Equals(DataFiles.AccountNumber, StringComparison.OrdinalIgnoreCase))
                 return DataFiles.MaskAccountNumber(value);
+            if (key.Equals(BankFeed.CategoryColumn, StringComparison.OrdinalIgnoreCase))
+                return BankCategories.Display(value);
             return value ?? "";
         }
 
@@ -1942,6 +2130,11 @@ namespace CastRightCatchInvManagement
             (table != null && table.Equals(DataFiles.Sales, StringComparison.OrdinalIgnoreCase)) ||
             title.Equals("Sales", StringComparison.OrdinalIgnoreCase) ||
             title.Equals("Sale", StringComparison.OrdinalIgnoreCase);
+
+        /// <summary>True when this details popup is a bank_transactions row.</summary>
+        private static bool IsBanking(string title, string? table) =>
+            (table != null && table.Equals(DataFiles.BankTransactions, StringComparison.OrdinalIgnoreCase)) ||
+            title.Equals("Banking", StringComparison.OrdinalIgnoreCase);
 
         /// <summary>True when this details popup is an invoices-table row.</summary>
         private static bool IsInvoice(string title, string? table) =>

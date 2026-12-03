@@ -43,7 +43,7 @@ namespace CastRightCatchInvManagement
                 string.IsNullOrWhiteSpace(search.FileBaseName))
                 return false;
 
-            var names = LoadDefault(search.FileBaseName);
+            var names = LoadDefault(PrefsName(search));
             // No saved default: callers fall back to the page's summary columns.
             if (names.Count == 0)
                 return false;
@@ -77,7 +77,7 @@ namespace CastRightCatchInvManagement
             {
                 SqliteInventory.WritePrefs(new Dictionary<string, string>
                 {
-                    [DefaultKey(search.FileBaseName)] = JsonSerializer.Serialize(names)
+                    [DefaultKey(PrefsName(search))] = JsonSerializer.Serialize(names)
                 });
                 return true;
             }
@@ -108,7 +108,7 @@ namespace CastRightCatchInvManagement
             {
                 SqliteInventory.WritePrefs(new Dictionary<string, string>
                 {
-                    [CurrentKey(search.FileBaseName)] = JsonSerializer.Serialize(names)
+                    [CurrentKey(PrefsName(search))] = JsonSerializer.Serialize(names)
                 });
             }
             // Prefs write can fail on a locked or remote-down database; keep using the table.
@@ -260,6 +260,12 @@ namespace CastRightCatchInvManagement
 
         /// <summary>Prefs key for this user's saved default column set on the table.</summary>
         private static string DefaultKey(string baseName) => "grid_columns_default_" + baseName;
+
+        /// <summary>LayoutKey when this grid has its own column prefs; otherwise the table name.</summary>
+        private static string PrefsName(ColumnSearch search) =>
+            string.IsNullOrWhiteSpace(search.LayoutKey)
+                ? search.FileBaseName ?? ""
+                : search.LayoutKey ?? "";
 
         /// <summary>Find a data column by stored key or header text, skipping the add-column button.</summary>
         private static DataGridViewColumn? Find(DataGridView grid, string name)

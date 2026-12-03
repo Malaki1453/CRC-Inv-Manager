@@ -10,10 +10,10 @@
     <AssemblyTitle>Cast Right Catch Inventory</AssemblyTitle>
     <Product>Cast Right Catch Inventory</Product>
     <Authors>Cast Right Catch Co.</Authors>
-    <Version>0.8.18</Version>
-    <AssemblyVersion>0.8.18.0</AssemblyVersion>
-    <FileVersion>0.8.18.0</FileVersion>
-    <InformationalVersion>0.8.18</InformationalVersion>
+    <Version>0.8.19</Version>
+    <AssemblyVersion>0.8.19.0</AssemblyVersion>
+    <FileVersion>0.8.19.0</FileVersion>
+    <InformationalVersion>0.8.19</InformationalVersion>
   </PropertyGroup>
 
   <ItemGroup>
@@ -29,6 +29,12 @@
     </EmbeddedResource>
     <!-- Sidecar .ico next to the exe so Explorer / shortcuts can show the CRC seal. -->
     <Content Include="Assets\app.ico" Link="CastRightCatchInvManagement.ico" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" ExcludeFromSingleFile="true" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- Snapshot of OutlookMail.cs before the ItemSend-hook removal; not compiled. -->
+    <Compile Remove="OutlookMail-old.cs" />
+    <None Include="OutlookMail-old.cs" />
   </ItemGroup>
 
   <ItemGroup>

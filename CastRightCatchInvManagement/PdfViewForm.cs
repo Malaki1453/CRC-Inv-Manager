@@ -3,7 +3,7 @@ using Microsoft.Web.WebView2.WinForms;
 
 namespace CastRightCatchInvManagement
 {
-    /// <summary>Dedicated PDF window (WebView2). Send opens Outlook with the file attached, or edit the source document.</summary>
+    /// <summary>Dedicated PDF window (WebView2). Send opens the current Outlook app with the PDF attached, or edit the source document.</summary>
     internal sealed class PdfViewForm : Form
     {
         private static readonly Dictionary<string, PdfViewForm> OpenDocs =
@@ -264,6 +264,7 @@ namespace CastRightCatchInvManagement
             {
                 _edit.Text = "Edit invoice";
                 _edit.Visible = true;
+                _edit.Enabled = true;
                 _subtitle.Text = stored
                     ? "Edit invoice opens Create Invoice and closes this window."
                     : "Send this PDF, or edit the source document.";
@@ -273,9 +274,13 @@ namespace CastRightCatchInvManagement
             {
                 _edit.Text = "Edit sales order";
                 _edit.Visible = true;
-                _subtitle.Text = stored
-                    ? "Edit sales order opens Create Sales Order and closes this window."
-                    : "Send this PDF, or edit the source document.";
+                bool canEdit = SalesOrderCanEdit();
+                _edit.Enabled = canEdit;
+                _subtitle.Text = !canEdit
+                    ? "This sales order is closed and cannot be edited."
+                    : stored
+                        ? "Edit sales order opens Create Sales Order and closes this window."
+                        : "Send this PDF, or edit the source document.";
             }
             // Both CRC purchase PDFs and stored vendor invoices edit on New Purchase.
             else if (_kind == DataFiles.PdfKindPurchase ||
@@ -283,6 +288,7 @@ namespace CastRightCatchInvManagement
             {
                 _edit.Text = "Edit purchase";
                 _edit.Visible = true;
+                _edit.Enabled = true;
                 _subtitle.Text = stored
                     ? _kind == DataFiles.PdfKindPurchaseInvoice
                         ? "Vendor invoice stored with this PO. Edit purchase opens New Purchase and closes this window."
@@ -294,18 +300,35 @@ namespace CastRightCatchInvManagement
             {
                 _edit.Text = "Edit sale";
                 _edit.Visible = true;
-                _subtitle.Text = stored
-                    ? "Edit sale opens New Sale and closes this window."
-                    : "Send this PDF, or edit the source document.";
+                bool canEdit = SalesOrderCanEdit();
+                _edit.Enabled = canEdit;
+                _subtitle.Text = !canEdit
+                    ? "This sales order is closed and cannot be edited."
+                    : stored
+                        ? "Edit sale opens New Sale and closes this window."
+                        : "Send this PDF, or edit the source document.";
             }
             // Ad-hoc files have no source form to jump to.
             else
             {
                 _edit.Visible = false;
+                _edit.Enabled = true;
                 _subtitle.Text = "Send this PDF.";
             }
 
             LayoutToolbar();
+        }
+
+        /// <summary>True when this PDF's sales rows can still be opened in Create Sales Order.</summary>
+        private bool SalesOrderCanEdit()
+        {
+            string key = (_key ?? "").Trim();
+            if (key.Length == 0)
+                return true;
+            var rows = _kind == DataFiles.PdfKindSale
+                ? DataFiles.FindSalesByPo(key)
+                : DataFiles.FindSalesBySo(key);
+            return rows.Count == 0 || DataFiles.SaleCanEdit(rows[0]);
         }
 
         /// <summary>Create the WebView2 environment and navigate to the PDF.</summary>
@@ -351,10 +374,10 @@ namespace CastRightCatchInvManagement
                 label.Text = message;
         }
 
-        /// <summary>Open a blank Outlook message with this PDF attached.</summary>
+        /// <summary>Open the current Outlook app with this PDF attached so the user can finish and Send.</summary>
         private void SendPdf()
         {
-            if (!OutlookMail.TryCompose(_path, _title.Text, out string error))
+            if (!OutlookMail.TryCompose(_path, _title.Text, _kind, _key, out string error))
                 ToastAlert.Error(this, error);
         }
 
@@ -395,6 +418,12 @@ namespace CastRightCatchInvManagement
                     return;
                 }
 
+                if (!DataFiles.SaleCanEdit(rows[0]))
+                {
+                    ToastAlert.Error(this, "This sales order is closed and cannot be edited.");
+                    return;
+                }
+
                 SalesOrder.OpenEdit(rows[0]);
                 opened = true;
             }
@@ -417,6 +446,12 @@ namespace CastRightCatchInvManagement
                 if (rows.Count == 0)
                 {
                     ToastAlert.Error(this, "No sale was found for this PDF.");
+                    return;
+                }
+
+                if (!DataFiles.SaleCanEdit(rows[0]))
+                {
+                    ToastAlert.Error(this, "This sales order is closed and cannot be edited.");
                     return;
                 }
 

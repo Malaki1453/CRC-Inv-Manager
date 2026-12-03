@@ -6,6 +6,10 @@ namespace CastRightCatchInvManagement
     internal static class MoneyFormat
     {
         private static readonly CultureInfo Usd = CultureInfo.GetCultureInfo("en-US");
+        private static readonly string[] CompactSuffixes =
+        {
+            "m", "b", "t", "qa", "qi", "sx", "sp", "oc"
+        };
         private static readonly HashSet<string> MoneyHeaders = new(StringComparer.OrdinalIgnoreCase)
         {
             "Amount", "Paid", "Outstanding", "Discount", "Tax", "Freight",
@@ -19,6 +23,39 @@ namespace CastRightCatchInvManagement
 
         /// <summary>USD with a dollar sign, grouping commas, and two decimals.</summary>
         public static string Display(decimal amount) => amount.ToString("C2", Usd);
+
+        /// <summary>
+        /// Product-line total: full USD under a million, then 1.23m / 1.78b / 2.00t and so on.
+        /// Saved values stay the exact dollars and cents.
+        /// </summary>
+        public static string Compact(decimal amount)
+        {
+            decimal abs = Math.Abs(amount);
+            if (abs < 1_000_000m)
+                return Display(amount);
+
+            decimal scale = 1_000_000m;
+            int tier = 0;
+            while (tier < CompactSuffixes.Length - 1)
+            {
+                decimal next = scale * 1000m;
+                if (abs < next)
+                    break;
+                scale = next;
+                tier++;
+            }
+
+            decimal rounded = Math.Round(amount / scale, 2, MidpointRounding.AwayFromZero);
+            if (Math.Abs(rounded) >= 1000m && tier < CompactSuffixes.Length - 1)
+            {
+                scale *= 1000m;
+                tier++;
+                rounded = Math.Round(amount / scale, 2, MidpointRounding.AwayFromZero);
+            }
+
+            string text = Math.Abs(rounded).ToString("0.00", CultureInfo.InvariantCulture) + CompactSuffixes[tier];
+            return amount < 0 ? "-" + text : text;
+        }
 
         /// <summary>Two decimals without a dollar sign (per-lb totals that are not currency labels).</summary>
         public static string Plain(decimal amount) => amount.ToString("0.00", CultureInfo.InvariantCulture);
@@ -45,9 +82,13 @@ namespace CastRightCatchInvManagement
             if (string.IsNullOrWhiteSpace(text))
                 return "";
             return TryParse(text, out decimal amount)
-                ? amount.ToString("0.00", CultureInfo.InvariantCulture)
+                ? Store(amount)
                 : "";
         }
+
+        /// <summary>Exact dollars and cents for a computed line total (never the compact label).</summary>
+        public static string Store(decimal amount) =>
+            amount.ToString("0.00", CultureInfo.InvariantCulture);
 
         /// <summary>True when this grid/header name is a dollar amount, not a quantity or label.</summary>
         public static bool IsMoneyHeader(string? header)
@@ -146,6 +187,7 @@ namespace CastRightCatchInvManagement
         /// </summary>
         public static void BindInput(TextBox box, bool formatOnLeave = true, bool allowNegative = true)
         {
+            box.TextAlign = HorizontalAlignment.Right;
             box.KeyPress += (_, e) =>
             {
                 if (char.IsControl(e.KeyChar))
@@ -209,17 +251,26 @@ namespace CastRightCatchInvManagement
                 return;
             var col = grid.Columns[e.ColumnIndex];
             string key = col.Tag as string ?? col.Name;
-            if (!IsMoneyHeader(col.HeaderText) && !IsMoneyHeader(key))
-                return;
             string raw = e.Value?.ToString() ?? "";
             if (raw.Length == 0)
                 return;
-            if (!TryParse(raw, out decimal amount))
+            if (IsMoneyHeader(col.HeaderText) || IsMoneyHeader(key))
+            {
+                if (!TryParse(raw, out decimal amount))
+                    return;
+                e.Value = Display(amount);
+                e.FormattingApplied = true;
+                if (e.CellStyle != null)
+                    e.CellStyle.Alignment = DataGridViewContentAlignment.MiddleRight;
                 return;
-            e.Value = Display(amount);
+            }
+
+            if (!ColumnSearch.IsDateColumn(col.HeaderText) && !ColumnSearch.IsDateColumn(key))
+                return;
+            if (!NumericDateBox.TryParseCell(raw, out var date))
+                return;
+            e.Value = date.ToString("MM/dd/yyyy", CultureInfo.InvariantCulture);
             e.FormattingApplied = true;
-            if (e.CellStyle != null)
-                e.CellStyle.Alignment = DataGridViewContentAlignment.MiddleRight;
         }
 
         private static string ReplaceSelection(TextBox box, string typed)

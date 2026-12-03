@@ -20,6 +20,7 @@ namespace CastRightCatchInvManagement
         public static readonly Color DangerFill = Color.FromArgb(255, 236, 230);
         public static readonly Color WaitAddFill = Color.FromArgb(255, 246, 220);
         public static readonly Color WaitEditFill = Color.FromArgb(255, 236, 196);
+        public static readonly Color UncategorizedFill = Color.FromArgb(255, 239, 150);
         public static readonly Color Success = Color.FromArgb(28, 110, 62);
         public static readonly Color SuccessFill = Color.FromArgb(230, 245, 234);
         public static readonly Color GridAlt = Color.FromArgb(250, 247, 241);
@@ -116,18 +117,42 @@ namespace CastRightCatchInvManagement
             button.Cursor = Cursors.Default;
         }
 
-        /// <summary>Solid navy action button used on toolbars.</summary>
+        /// <summary>Solid navy action button used on toolbars. Greys out when Enabled is false.</summary>
         public static void StyleNavyButton(Button button)
         {
             button.FlatStyle = FlatStyle.Flat;
             button.FlatAppearance.BorderSize = 0;
-            button.FlatAppearance.MouseOverBackColor = NavyMid;
-            button.FlatAppearance.MouseDownBackColor = NavyDark;
-            button.BackColor = Navy;
-            button.ForeColor = Color.White;
             button.Font = BodyBold;
-            button.Cursor = Cursors.Hand;
             button.UseVisualStyleBackColor = false;
+            ApplyNavyEnabled(button);
+            button.EnabledChanged -= NavyEnabledChanged;
+            button.EnabledChanged += NavyEnabledChanged;
+        }
+
+        private static void NavyEnabledChanged(object? sender, EventArgs e)
+        {
+            if (sender is Button button)
+                ApplyNavyEnabled(button);
+        }
+
+        /// <summary>Navy when enabled; cream/muted when the action is not available.</summary>
+        private static void ApplyNavyEnabled(Button button)
+        {
+            if (button.Enabled)
+            {
+                button.FlatAppearance.MouseOverBackColor = NavyMid;
+                button.FlatAppearance.MouseDownBackColor = NavyDark;
+                button.BackColor = Navy;
+                button.ForeColor = Color.White;
+                button.Cursor = Cursors.Hand;
+                return;
+            }
+
+            button.FlatAppearance.MouseOverBackColor = CreamDark;
+            button.FlatAppearance.MouseDownBackColor = CreamDark;
+            button.BackColor = CreamDark;
+            button.ForeColor = Muted;
+            button.Cursor = Cursors.Default;
         }
 
         /// <summary>White navy-outline button for secondary actions.</summary>
@@ -238,8 +263,8 @@ namespace CastRightCatchInvManagement
             grid.GridColor = GridLine;
             grid.EnableHeadersVisualStyles = false;
             grid.ColumnHeadersBorderStyle = DataGridViewHeaderBorderStyle.None;
-            grid.ColumnHeadersHeight = 40;
             grid.ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.DisableResizing;
+            EnsureColumnHeaders(grid);
             grid.ColumnHeadersDefaultCellStyle = new DataGridViewCellStyle
             {
                 BackColor = HeaderBack,
@@ -412,6 +437,24 @@ namespace CastRightCatchInvManagement
             grid.AllowUserToResizeColumns = true;
         }
 
+        /// <summary>
+        /// Keep navy headers visible. FillGrid on a hidden history tab can collapse
+        /// ColumnHeadersHeight to a few pixels while DisableResizing is on.
+        /// </summary>
+        public static void EnsureColumnHeaders(DataGridView grid)
+        {
+            if (grid.IsDisposed)
+                return;
+            grid.ColumnHeadersVisible = true;
+            if (grid.ColumnHeadersHeight >= 36)
+                return;
+
+            var mode = grid.ColumnHeadersHeightSizeMode;
+            grid.ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.EnableResizing;
+            grid.ColumnHeadersHeight = 40;
+            grid.ColumnHeadersHeightSizeMode = mode;
+        }
+
         /// <summary>Size each visible data column to its longest cell, then fill leftover width.</summary>
         public static void FitAllColumns(DataGridView grid)
         {
@@ -420,6 +463,7 @@ namespace CastRightCatchInvManagement
                 return;
 
             EnsureManualColumnWidths(grid);
+            EnsureColumnHeaders(grid);
             for (int i = 0; i < grid.Columns.Count; i++)
             {
                 // Hidden, "+", and action-button columns keep a fixed width.
@@ -428,6 +472,9 @@ namespace CastRightCatchInvManagement
                 FitLongest(grid, i);
             }
 
+            // Compact history cards size to content and leave leftover space on the right.
+            if (grid.Tag is ColumnSearch search && !search.StretchColumns)
+                return;
             StretchVisibleColumns(grid);
         }
 

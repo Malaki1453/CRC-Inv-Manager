@@ -76,6 +76,7 @@ namespace CastRightCatchInvManagement
         private bool _syncingCompany;
         private bool _loadingVendorLookup;
         private ListBox _productConditions = null!;
+        private ListBox _bankCategories = null!;
 
         /// <summary>Register this page and build User, Groups, Pages, and Admin tabs.</summary>
         public AdminSettings()
@@ -108,6 +109,7 @@ namespace CastRightCatchInvManagement
                 LoadNumbering();
                 LoadVendorTypes();
                 LoadProductConditions();
+                LoadBankCategories();
                 // Leaving the tab would lose unsaved SMTP edits.
                 if (_smtpDirty)
                     SaveMail();
@@ -981,7 +983,7 @@ namespace CastRightCatchInvManagement
                 Height = 40,
                 Font = Theme.Body,
                 ForeColor = Theme.Muted,
-                Text = "Company information, document numbers, stay signed in, login email (SMTP), vendor types, product conditions, and the live bank feed are administrator-only. They apply to everyone."
+                Text = "Company information, document numbers, stay signed in, login email (SMTP), vendor types, product conditions, bank categories, and the live bank feed are administrator-only. They apply to everyone."
             };
             var session = new CardPanel { Dock = DockStyle.Top, Height = 168 };
             LayoutSessionCard(session);
@@ -993,6 +995,8 @@ namespace CastRightCatchInvManagement
             LayoutMinProfitCard(minProfit);
             var types = new CardPanel { Dock = DockStyle.Top, Height = 490 };
             LayoutVendorTypesCard(types);
+            var bankCategories = new CardPanel { Dock = DockStyle.Top, Height = 270 };
+            LayoutBankCategoriesCard(bankCategories);
             var conditions = new CardPanel { Dock = DockStyle.Top, Height = 270 };
             LayoutProductConditionsCard(conditions);
             var mail = new CardPanel { Dock = DockStyle.Top, Height = 280 };
@@ -1008,6 +1012,9 @@ namespace CastRightCatchInvManagement
             host.Controls.Add(spacerMail);
             host.Controls.Add(types);
             host.Controls.Add(spacerTypes);
+            var spacerBankCategories = new Panel { Dock = DockStyle.Top, Height = 16, BackColor = Theme.Cream };
+            host.Controls.Add(bankCategories);
+            host.Controls.Add(spacerBankCategories);
             var spacerConditions = new Panel { Dock = DockStyle.Top, Height = 16, BackColor = Theme.Cream };
             host.Controls.Add(conditions);
             host.Controls.Add(spacerConditions);
@@ -1197,6 +1204,158 @@ namespace CastRightCatchInvManagement
                 .ToList();
             ProductConditions.Save(names);
             LoadProductConditions();
+        }
+
+        /// <summary>Banking Category names (Not categorized plus extras).</summary>
+        private void LayoutBankCategoriesCard(CardPanel card)
+        {
+            var heading = new Label
+            {
+                Text = "Bank categories",
+                Font = Theme.SectionTitle,
+                ForeColor = Theme.Navy,
+                Location = new Point(24, 14),
+                AutoSize = true
+            };
+            var hint = new Label
+            {
+                Text = "These names fill Category on Banking. Not categorized stays in the list and uncategorized lines stay at the top of the table when they match the filters.",
+                Font = Theme.Small,
+                ForeColor = Theme.Muted,
+                Location = new Point(24, 42),
+                Size = new Size(700, 32)
+            };
+
+            var lbl = new Label { Text = "CATEGORIES", Location = new Point(24, 76) };
+            Theme.StyleFieldLabel(lbl);
+            _bankCategories = new ListBox
+            {
+                Location = new Point(24, 94),
+                Size = new Size(280, 120),
+                Font = Theme.Body,
+                BorderStyle = BorderStyle.FixedSingle
+            };
+            var buttons = ActionRow(24, 222, 280, AddBankCategory, RenameBankCategory, DeleteBankCategory);
+
+            card.Controls.Add(heading);
+            card.Controls.Add(hint);
+            card.Controls.Add(lbl);
+            card.Controls.Add(_bankCategories);
+            foreach (var button in buttons)
+                card.Controls.Add(button);
+            LoadBankCategories();
+        }
+
+        /// <summary>Fill the category list from shared settings.</summary>
+        private void LoadBankCategories()
+        {
+            if (_bankCategories == null)
+                return;
+            string? keep = _bankCategories.SelectedItem as string;
+            BankCategories.Reload();
+            _bankCategories.Items.Clear();
+            foreach (string name in BankCategories.Load())
+                _bankCategories.Items.Add(name);
+            if (keep != null)
+            {
+                for (int i = 0; i < _bankCategories.Items.Count; i++)
+                {
+                    if (_bankCategories.Items[i] is string item &&
+                        item.Equals(keep, StringComparison.OrdinalIgnoreCase))
+                    {
+                        _bankCategories.SelectedIndex = i;
+                        return;
+                    }
+                }
+            }
+
+            if (_bankCategories.Items.Count > 0)
+                _bankCategories.SelectedIndex = 0;
+        }
+
+        /// <summary>Prompt for a new Banking Category name.</summary>
+        private void AddBankCategory()
+        {
+            string? name = PromptText("New bank category", "CATEGORY NAME");
+            if (string.IsNullOrWhiteSpace(name))
+                return;
+            var names = BankCategories.Load();
+            if (names.Any(item => item.Equals(name, StringComparison.OrdinalIgnoreCase)))
+            {
+                MessageBox.Show("That category already exists.", "Bank categories",
+                    MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+
+            names.Add(name.Trim());
+            BankCategories.Save(names);
+            LoadBankCategories();
+            _bankCategories.SelectedIndex = _bankCategories.Items.Count - 1;
+        }
+
+        /// <summary>Rename a custom category. Not categorized stays as it is.</summary>
+        private void RenameBankCategory()
+        {
+            if (_bankCategories.SelectedItem is not string current || current.Length == 0)
+            {
+                MessageBox.Show("Select a category to rename.", "Bank categories",
+                    MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+
+            if (BankCategories.IsBuiltIn(current))
+            {
+                MessageBox.Show("Not categorized cannot be renamed.", "Bank categories",
+                    MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+
+            string? name = PromptText("Rename bank category", "CATEGORY NAME", current, "Save");
+            if (string.IsNullOrWhiteSpace(name) || name.Equals(current, StringComparison.OrdinalIgnoreCase))
+                return;
+            var names = BankCategories.Load();
+            if (names.Any(item => item.Equals(name, StringComparison.OrdinalIgnoreCase)))
+            {
+                MessageBox.Show("That category already exists.", "Bank categories",
+                    MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+
+            string neu = name.Trim();
+            for (int i = 0; i < names.Count; i++)
+            {
+                if (names[i].Equals(current, StringComparison.OrdinalIgnoreCase))
+                    names[i] = neu;
+            }
+
+            BankCategories.Save(names);
+            DataFiles.RenameBankCategory(current, neu);
+            LoadBankCategories();
+        }
+
+        /// <summary>Remove a custom category. Lines using it become Not categorized.</summary>
+        private void DeleteBankCategory()
+        {
+            if (_bankCategories.SelectedItem is not string current || current.Length == 0)
+            {
+                MessageBox.Show("Select a category to delete.", "Bank categories",
+                    MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+
+            if (BankCategories.IsBuiltIn(current))
+            {
+                MessageBox.Show("Not categorized cannot be removed.", "Bank categories",
+                    MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+
+            var names = BankCategories.Load()
+                .Where(item => !item.Equals(current, StringComparison.OrdinalIgnoreCase))
+                .ToList();
+            BankCategories.Save(names);
+            DataFiles.ClearBankCategory(current);
+            LoadBankCategories();
         }
 
         /// <summary>Type list, named filters, and purchase-slot combos.</summary>

@@ -23,6 +23,10 @@ namespace CastRightCatchInvManagement
                 Filter = "PDF files (*.pdf)|*.pdf|All files (*.*)|*.*",
                 CheckFileExists = true
             };
+            string testData = Path.GetFullPath(Path.Combine(
+                AppContext.BaseDirectory, "..", "..", "..", "..", "test data"));
+            if (Directory.Exists(testData))
+                dialog.InitialDirectory = testData;
             // Cancel should not treat the last path as a pick.
             if (dialog.ShowDialog(owner) != DialogResult.OK)
                 return false;
@@ -30,6 +34,92 @@ namespace CastRightCatchInvManagement
             fileName = Path.GetFileName(dialog.FileName);
             bytes = File.ReadAllBytes(dialog.FileName);
             return bytes.Length > 0;
+        }
+
+        /// <summary>Pick and parse an invoice PDF, or null when the user cancels or the file cannot be read.</summary>
+        public static PurchaseInvoiceDraft? TryLoadPicked(IWin32Window? owner)
+        {
+            if (!TryPick(owner, out string fileName, out byte[] bytes))
+                return null;
+
+            try
+            {
+                return Read(bytes, fileName);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(
+                    ex.Message,
+                    "Import Invoice PDF",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Warning);
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// Incoming vendor invoices go to New Purchase; invoices we issued go to Create Invoice.
+        /// Returns false when the user cancels or access is denied.
+        /// </summary>
+        public static bool RoutePicked(IWin32Window? owner)
+        {
+            var draft = TryLoadPicked(owner);
+            if (draft == null)
+                return false;
+
+            bool? incoming = AskIncoming(owner, draft);
+            if (incoming == null)
+                return false;
+            if (!ConfirmBlank(owner, draft, incoming.Value))
+                return false;
+
+            if (incoming.Value)
+                AddPurchase.QueueImport(draft);
+            else
+                InvoicePdf.QueueImport(draft);
+            return true;
+        }
+
+        /// <summary>Parser decision, or Yes/No when the PDF did not say incoming vs issued. Null is cancel.</summary>
+        public static bool? AskIncoming(IWin32Window? owner, PurchaseInvoiceDraft draft)
+        {
+            if (draft.Incoming is bool known)
+                return known;
+
+            var ask = MessageBox.Show(
+                owner,
+                "Could not tell if this is a vendor invoice we received, or an invoice we issued.\n\nYes = incoming (purchase order).\nNo = outgoing (invoice we issued).",
+                "Import Invoice PDF",
+                MessageBoxButtons.YesNoCancel,
+                MessageBoxIcon.Question);
+            if (ask == DialogResult.Cancel)
+                return null;
+            return ask == DialogResult.Yes;
+        }
+
+        /// <summary>Ask before attaching an unreadable or scan-only PDF as a blank draft.</summary>
+        public static bool ConfirmBlank(IWin32Window? owner, PurchaseInvoiceDraft draft, bool incoming)
+        {
+            string dest = incoming ? "New Purchase" : "Create Invoice";
+            if (draft.Error is { Length: > 0 })
+            {
+                return MessageBox.Show(
+                    owner,
+                    "Could not read that PDF (" + draft.Error + ").\n\nAttach it and fill " + dest + " by hand?",
+                    "Import Invoice PDF",
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Warning) == DialogResult.Yes;
+            }
+
+            if (draft.HasText)
+                return true;
+
+            return MessageBox.Show(
+                owner,
+                "This PDF has no readable text (it may be a scan).\n\nAttach it and fill " + dest + " by hand?",
+                "Import Invoice PDF",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning) == DialogResult.Yes;
         }
 
         /// <summary>Store the vendor invoice PDF on the purchase PO so it can be reopened later.</summary>
@@ -50,7 +140,7 @@ namespace CastRightCatchInvManagement
                 bytes);
         }
 
-        /// <summary>Parse a vendor/customer invoice PDF into a draft for Create Invoice to review.</summary>
+        /// <summary>Parse a vendor/customer invoice PDF into a draft for New Purchase or Create Invoice to review.</summary>
         public static PurchaseInvoiceDraft Read(byte[] pdf, string fileName)
         {
             var draft = new PurchaseInvoiceDraft
@@ -84,12 +174,18 @@ namespace CastRightCatchInvManagement
             string soldTo = SectionAfter(lines, @"Sold\s*To", @"Bill\s*To", @"Invoice\s*To");
             string shipTo = SectionAfter(lines, @"Ship\s*To", @"Deliver\s*To", @"Ship\s*To\s*Address");
             MatchVendor(draft, header);
+            MatchVendorFromFile(draft);
             MatchCustomer(draft, soldTo.Length > 0 ? soldTo : blob);
-            MatchLabels(draft, blob, lines);
+            MatchLabels(draft, blob, lines, draft.FileName);
             MatchLines(draft, lines);
+            FillVendorFromLetterhead(draft, lines);
             draft.SoldTo = CleanBlock(soldTo);
             draft.ShipTo = CleanBlock(shipTo);
             DetectDirection(draft, header, soldTo, blob);
+            CaptureInvoiceTotal(draft, lines);
+            ExpandPackageSplits(draft);
+            AppendLotToDescription(draft);
+            CheckLineTotals(draft);
             return draft;
         }
 
@@ -190,6 +286,71 @@ namespace CastRightCatchInvManagement
             // Terms from the vendor record only fill when the PDF did not already name them.
             if (best.Hit.Extra.Length > 0 && draft.Terms.Length == 0)
                 draft.Terms = best.Hit.Extra;
+        }
+
+        /// <summary>
+        /// CRC files these PDFs as CODE - Invoice …; that prefix is a vendor code when
+        /// letterhead did not already match a vendor row.
+        /// </summary>
+        private static void MatchVendorFromFile(PurchaseInvoiceDraft draft)
+        {
+            // Letterhead already found a vendor: keep it.
+            if (draft.VendorCode.Length > 0)
+                return;
+
+            string name = Path.GetFileName(draft.FileName) ?? "";
+            var match = Regex.Match(name, @"^([A-Za-z]{3,6})(?:-|\s)");
+            // Filename does not start with a short vendor code.
+            if (!match.Success)
+                return;
+
+            string code = match.Groups[1].Value.Trim();
+            foreach (var record in DataFiles.VisibleRecords(DataFiles.Vendors))
+            {
+                // Codes are unique; this prefix is that vendor.
+                if (!DataFiles.GetRecord(record, "Code").Trim()
+                        .Equals(code, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                draft.VendorCode = code;
+                draft.VendorName = DataFiles.PartyDocumentName(record);
+                if (draft.VendorName.Length == 0)
+                    draft.VendorName = DataFiles.PartyCompanyName(record);
+                if (draft.Terms.Length == 0)
+                    draft.Terms = DataFiles.GetRecord(record, "Terms");
+                return;
+            }
+        }
+
+        /// <summary>Use the first letterhead company line when no vendor row matched.</summary>
+        private static void FillVendorFromLetterhead(PurchaseInvoiceDraft draft, List<PdfLine> lines)
+        {
+            // Catalog or filename already filled the vendor.
+            if (draft.VendorName.Length > 0 || draft.VendorCode.Length > 0)
+                return;
+
+            foreach (var line in lines.Take(16))
+            {
+                string text = line.Text.Trim();
+                // Skip labels, our own name, and short noise.
+                if (text.Length < 8 || IsSectionLabel(text) || IsOurCompany(text))
+                    continue;
+                if (Regex.IsMatch(text, @"\b(information|invoice|bill to|sold to|account|acount|consignee)\b", RegexOptions.IgnoreCase))
+                    continue;
+                if (Regex.IsMatch(text, @"\d{1,2}[./-]\d{1,2}"))
+                    continue;
+                if (!Regex.IsMatch(
+                        text,
+                        @"\b(llc|inc\.?|ltd\.?|co\.|seafoods?|fisheries|logistics|trucking|forwarders|transit)\b",
+                        RegexOptions.IgnoreCase))
+                    continue;
+                draft.VendorName = text;
+                return;
+            }
+
+            string hint = Path.GetFileName(draft.FileName) ?? "";
+            var prefix = Regex.Match(hint, @"^([A-Za-z]{3,6})(?:-|\s)");
+            if (prefix.Success)
+                draft.VendorName = prefix.Groups[1].Value.ToUpperInvariant();
         }
 
         /// <summary>Fill customer code/name when Sold To scores high enough against Customers.</summary>
@@ -416,33 +577,62 @@ namespace CastRightCatchInvManagement
         }
 
         /// <summary>Pull PO, invoice #, terms, and dates from labeled fields in the PDF text.</summary>
-        private static void MatchLabels(PurchaseInvoiceDraft draft, string blob, List<PdfLine> lines)
+        private static void MatchLabels(
+            PurchaseInvoiceDraft draft,
+            string blob,
+            List<PdfLine> lines,
+            string fileName)
         {
-            draft.Po = FirstGroup(blob,
-                @"\b(?:P\.?\s*O\.?|Purchase\s+Order)(?:\s*(?:#|No\.?|Number))?\s*[:#]?\s*([A-Z0-9][A-Z0-9\-_/.]*)",
-                @"\bOur\s+PO\s*[:#]?\s*([A-Z0-9][A-Z0-9\-_/.]*)");
-            draft.InvoiceNumber = FirstGroup(blob,
-                @"\bInvoice\s*(?:#|No\.?|Number)?\s*[:#]?\s*([A-Z0-9][A-Z0-9\-_/.]*)");
-            draft.SoNumber = FirstGroup(blob,
+            draft.Po = FirstCrcPo(blob);
+            // Filename is CODE - Invoice … - CRC26-10194.pdf when the page left PO blank.
+            if (draft.Po.Length == 0)
+                draft.Po = FirstCrcPo(fileName);
+            // Labeled PO / Customer PO when neither the page nor the file name had a CRC number.
+            if (draft.Po.Length == 0)
+            {
+                draft.Po = FirstGroup(blob,
+                    @"\bCustomer\s+PO\s*[:#]?\s*(?:PO\s*)?([A-Z0-9][A-Z0-9\-_/.]*)",
+                    @"\b(?:P\.?\s*O\.?|Purchase\s+Order)(?:\s*(?:#|No\.?|Number))?\s*[:#]?\s*([A-Z0-9][A-Z0-9\-_/.]*)",
+                    @"\bOur\s+PO\s*[:#]?\s*([A-Z0-9][A-Z0-9\-_/.]*)",
+                    @"\bRLS#\s*([A-Z0-9][A-Z0-9\-_/.]*)");
+            }
+
+            draft.InvoiceNumber = WithDigit(FirstGroup(blob,
+                @"\bInvoice\s*(?:#|No\.?|Number)?\s*[:#]?\s*([A-Z0-9][A-Z0-9\-_/.]*)",
+                @"\bInvoice\s*No\.?\s*.{0,80}?(\d{5,12})",
+                @"\bPINV\s*[:#]?\s*([A-Z0-9][A-Z0-9\-_/.]*)"));
+            draft.SoNumber = WithDigit(FirstGroup(blob,
                 @"\bS\.?O\.?\s*(?:#|No\.?|Number)?\s*[:#]?\s*([A-Z0-9][A-Z0-9\-_/.]*)",
-                @"\bSales\s+Order\s*(?:#|No\.?|Number)?\s*[:#]?\s*([A-Z0-9][A-Z0-9\-_/.]*)");
+                @"\bSales\s+Order\s*(?:#|No\.?|Number)?\s*[:#]?\s*([A-Z0-9][A-Z0-9\-_/.]*)"));
 
             string terms = FirstGroup(blob,
                 @"\bTerms?\s*[:#]?\s*(NET\s*\d+(?:\s*DAYS?)?)",
-                @"\bPayment\s+Terms?\s*[:#]?\s*([A-Z0-9][A-Z0-9 /-]{2,24})");
+                @"\bPayment\s+Terms?\s*[:#]?\s*([A-Z0-9][A-Z0-9 /-]{2,24})",
+                @"\bTerms?\s*[:#]?\s*(\d{1,3})\b");
             // Explicit payment terms on the PDF override the vendor-record default.
             if (terms.Length > 0)
+            {
+                if (Regex.IsMatch(terms, @"^\d+$"))
+                    terms = "Net " + terms;
                 draft.Terms = terms;
+            }
 
             draft.InvoiceDate = FirstDate(blob, lines,
-                @"Invoice\s*Date", @"Inv\.?\s*Date", @"Date\s+Issued", @"^Date$");
-            draft.DueDate = FirstDate(blob, lines, @"Due\s*Date", @"Payment\s*Due", @"Pay\s*By");
-            draft.ShipDate = FirstDate(blob, lines, @"Ship(?:ping)?\s*Date", @"Shipped", @"Ship\s+On");
+                @"Invoice\s*Date", @"Inv\.?\s*Date", @"Document\s*Date", @"Date\s+Issued", @"^Date$");
+            draft.DueDate = FirstDate(blob, lines, @"Due\s*Date", @"Payment\s*Due", @"Pay\s*By", @"Due\s*On");
+            draft.ShipDate = FirstDate(blob, lines,
+                @"Ship(?:ment|ping)?\s*Date", @"Shipped", @"Ship\s+On", @"Pickup\s*Date");
+
+            string via = FirstGroup(blob,
+                @"\bShip(?:ment)?\s+(?:Via|Method)\s*[:#]?\s*([A-Za-z][A-Za-z0-9 /-]{1,24})",
+                @"\bFOB\s*[:#]?\s*(COL(?:LECT)?|DELIVERED|PREPAID)");
+            if (via.Length > 0)
+                draft.ShipVia = via;
 
             // Many invoices only print a date in the header with no "Invoice Date" label.
             if (draft.InvoiceDate == null)
             {
-                foreach (var line in lines.Take(12))
+                foreach (var line in lines.Take(16))
                 {
                     // First parseable date in the header is treated as the invoice date.
                     if (TryFindDate(line.Text, out var date))
@@ -469,8 +659,8 @@ namespace CastRightCatchInvManagement
 
             foreach (var line in lines)
             {
-                // Totals/tax/freight rows are not products.
-                if (IsTotalLine(line.Text))
+                // Totals and footer rows are not products.
+                if (IsEndRow(line.Text) || IsSkipRow(line.Text))
                     continue;
                 var parsed = ParseItemLine(line.Text, items);
                 // Keep only rows that looked like a product with qty/price.
@@ -487,22 +677,16 @@ namespace CastRightCatchInvManagement
             for (int i = 0; i < lines.Count; i++)
             {
                 string text = lines[i].Text;
-                int hits = 0;
-                // Each matching column kind is one vote toward "this is the item table header".
-                if (HasToken(text, "item", "code", "sku", "product", "plu"))
-                    hits++;
-                if (HasToken(text, "description", "desc", "product"))
-                    hits++;
-                if (HasToken(text, "cs", "cases", "ctn", "qty", "quantity"))
-                    hits++;
-                if (HasToken(text, "lb", "lbs", "weight", "net", "volume"))
-                    hits++;
-                if (HasToken(text, "price", "rate", "unit"))
-                    hits++;
-                if (HasToken(text, "amount", "total", "ext"))
-                    hits++;
+                // Pair a split header (Quantity on one line, Description on the next).
+                if (i + 1 < lines.Count && HeaderHits(lines[i + 1].Text) >= 2)
+                    text += " " + lines[i + 1].Text;
+                int hits = HeaderHits(text);
+                bool enough = hits >= 3 ||
+                    (hits >= 2 &&
+                     HasToken(text, "description", "desc", "item", "comment", "activity", "charges") &&
+                     HasToken(text, "amount", "total", "qty", "quantity", "price", "rate", "charge"));
                 // Need several column labels so a lone "Total" line is not treated as the table.
-                if (hits > bestHits && hits >= 3)
+                if (enough && hits > bestHits)
                 {
                     bestHits = hits;
                     best = i;
@@ -512,6 +696,25 @@ namespace CastRightCatchInvManagement
             return best;
         }
 
+        /// <summary>Count how many item-table column kinds appear on a line.</summary>
+        private static int HeaderHits(string text)
+        {
+            int hits = 0;
+            if (HasToken(text, "item", "code", "sku", "product", "plu", "activity"))
+                hits++;
+            if (HasToken(text, "description", "desc", "product", "comment", "charges"))
+                hits++;
+            if (HasToken(text, "cs", "cases", "ctn", "qty", "quantity", "units", "ordered", "shipped", "required"))
+                hits++;
+            if (HasToken(text, "lb", "lbs", "weight", "net", "volume"))
+                hits++;
+            if (HasToken(text, "price", "rate", "cost"))
+                hits++;
+            if (HasToken(text, "amount", "total", "ext", "charge"))
+                hits++;
+            return hits;
+        }
+
         /// <summary>Parse item rows under a classified header until totals or a new header.</summary>
         private static void ReadTable(
             PurchaseInvoiceDraft draft,
@@ -519,34 +722,71 @@ namespace CastRightCatchInvManagement
             int headerIndex,
             List<ItemHit> items)
         {
-            var header = lines[headerIndex];
+            var header = MergeHeaderRow(lines, headerIndex);
             var columns = ClassifyColumns(header);
-            // Without X positions, fall back to the whole-line parser later.
-            if (columns.Count == 0)
-                return;
+            int start = headerIndex + 1;
+            // The next visual line is the rest of a split header (Quantity / Description).
+            if (start < lines.Count && HeaderHits(lines[start].Text) >= 2 &&
+                HeaderHits(lines[headerIndex].Text) < 4)
+                start++;
 
-            for (int i = headerIndex + 1; i < lines.Count; i++)
+            bool hasVolColumn = columns.Any(c => c.Kind == "vol");
+            for (int i = start; i < lines.Count; i++)
             {
                 var line = lines[i];
                 // Skip spacer rows between item lines.
                 if (line.Text.Length == 0)
                     continue;
-                // Totals or another header ends the item table.
-                if (IsTotalLine(line.Text) || LooksLikeHeader(line.Text))
+                // Amount due / remit footer ends the item table.
+                if (IsEndRow(line.Text))
+                    break;
+                // Subtotals and tax rows sit between charge groups; skip, do not stop.
+                if (IsSkipRow(line.Text))
+                    continue;
+                // A second header later on the page is a new table we do not join.
+                if (i > start + 1 && LooksLikeHeader(line.Text) && HeaderHits(line.Text) >= 3)
                     break;
 
-                var parsed = ParseItemLine(line.Text, items);
+                // Wrapped description / pack / lot lines belong on the previous product.
+                if (draft.Lines.Count > 0 && IsWrapLine(line.Text))
+                {
+                    ApplyWrap(draft.Lines[^1], line.Text);
+                    continue;
+                }
+
+                var parsed = ParseByColumns(line, columns, items, hasVolColumn);
                 // Column X positions recover rows the free-text parser missed.
                 if (parsed == null)
-                    parsed = ParseByColumns(line, columns, items);
+                    parsed = ParseItemLine(line.Text, items);
                 // Neither parser recognized a product on this row.
                 if (parsed == null)
                     continue;
                 // A qty-only row with no product identity is not a line we can save.
                 if (parsed.ItemCode.Length == 0 && parsed.Description.Length == 0)
                     continue;
+                // Footer / PO-repeat rows are not products.
+                if (IsSkipRow(parsed.Description) || IsEndRow(parsed.Description))
+                    continue;
+                if (Regex.IsMatch((parsed.Description ?? "").Trim(), @"^(n/?a\s*)+$", RegexOptions.IgnoreCase))
+                    continue;
+                StampPoAndLot(parsed, line.Text);
+                InferPackAndCoo(parsed, line.Text);
                 draft.Lines.Add(parsed);
             }
+        }
+
+        /// <summary>Join a split header so Quantity / Description / Amount share one X map.</summary>
+        private static PdfLine MergeHeaderRow(List<PdfLine> lines, int headerIndex)
+        {
+            var words = lines[headerIndex].Words.ToList();
+            if (headerIndex + 1 < lines.Count &&
+                HeaderHits(lines[headerIndex + 1].Text) >= 2 &&
+                HeaderHits(lines[headerIndex].Text) < 4)
+                words.AddRange(lines[headerIndex + 1].Words);
+            // No word boxes: keep the original line for the text fallback.
+            if (words.Count == 0)
+                return lines[headerIndex];
+            return ToLine(lines[headerIndex].Page, words);
         }
 
         /// <summary>Map header words to item/desc/qty/price columns by their X position.</summary>
@@ -557,39 +797,104 @@ namespace CastRightCatchInvManagement
             if (header.Words.Count == 0)
                 return columns;
 
-            foreach (var word in header.Words)
+            var words = header.Words.OrderBy(w => w.X).ToList();
+            for (int i = 0; i < words.Count; i++)
             {
-                string kind = ColumnKind(word.Text);
+                string here = words[i].Text.Trim().Trim(':');
+                string next = i + 1 < words.Count ? words[i + 1].Text.Trim().Trim(':') : "";
+                string kind = ColumnKind(here, next, out bool skipNext);
                 // Ignore filler words on the header row.
                 if (kind.Length == 0)
                     continue;
-                columns.Add((kind, word.X));
+                columns.Add((kind, words[i].X));
+                // Phrase already consumed the next word (Unit Cost, Lot No).
+                if (skipNext)
+                    i++;
             }
 
             return columns;
         }
 
-        /// <summary>Normalize a header token into an item-table column kind, or empty if unknown.</summary>
-        private static string ColumnKind(string token)
+        /// <summary>Normalize a header token (and optional next word) into a column kind.</summary>
+        private static string ColumnKind(string token, string next, out bool skipNext)
         {
-            token = token.Trim().Trim(':').ToLowerInvariant();
+            skipNext = false;
+            token = token.Trim().Trim('#').ToLowerInvariant();
+            next = next.Trim().Trim('#').ToLowerInvariant();
+            string pair = (token + " " + next).Trim();
+            if (pair is "unit cost" or "unit price" or "unit rate")
+            {
+                skipNext = true;
+                return "price";
+            }
+
+            // AQUA: Quantity (LBS) is pounds, not a second case-count column.
+            if (pair is "quantity (lbs)" or "qty (lbs)" or "quantity lbs" or "qty lbs"
+                or "quantity weight" or "qty weight")
+            {
+                skipNext = true;
+                return "vol";
+            }
+
+            if (pair is "line amount")
+            {
+                skipNext = true;
+                return "amount";
+            }
+
+            if (pair is "lot no" or "lot number" or "record no")
+            {
+                skipNext = true;
+                return "lot";
+            }
+
+            if (pair is "prod of" or "country of" or "origin lbs")
+            {
+                skipNext = true;
+                return "coo";
+            }
+
+            if (pair is "gross weight" or "net weight" or "bill-as" or "bill as")
+            {
+                skipNext = true;
+                return "vol";
+            }
+
+            if (pair is "charge type" or "unit of")
+            {
+                skipNext = true;
+                return "";
+            }
+
+            if (pair is "product id" or "item code")
+            {
+                skipNext = true;
+                return "item";
+            }
+
             return token switch
             {
-                // Product identity columns.
-                "item" or "code" or "sku" or "plu" or "product#" or "item#" => "item",
-                "description" or "desc" or "product" or "name" => "desc",
-                "cs" or "cases" or "ctn" or "qty" or "quantity" or "ord" => "cs",
+                "item" or "code" or "sku" or "plu" or "product#" or "item#" or "activity" => "item",
+                "description" or "desc" or "product" or "name" or "comment" or "charges" => "desc",
+                "cs" or "cases" or "ctn" or "qty" or "quantity" or "ord" or "ordered" or "shipped"
+                    or "required" or "units" => "cs",
                 "pack" or "size" or "packsize" => "pack",
-                "lb" or "lbs" or "weight" or "net" or "nw" or "volume" or "kgs" => "vol",
-                "price" or "rate" or "unit" or "cost" => "price",
-                "amount" or "total" or "ext" or "extension" => "amount",
+                "lb" or "lbs" or "(lbs)" or "weight" or "net" or "nw" or "volume" or "kgs" => "vol",
+                "price" or "rate" or "cost" => "price",
+                "amount" or "total" or "ext" or "extension" or "charge" => "amount",
                 "coo" or "origin" or "country" => "coo",
+                "lot" => "lot",
+                "po" or "po#" => "po",
                 _ => ""
             };
         }
 
         /// <summary>Bucket words into header columns and build a purchase line from those cells.</summary>
-        private static PurchaseLine? ParseByColumns(PdfLine line, List<(string Kind, double X)> columns, List<ItemHit> items)
+        private static PurchaseLine? ParseByColumns(
+            PdfLine line,
+            List<(string Kind, double X)> columns,
+            List<ItemHit> items,
+            bool hasVolColumn)
         {
             // No word boxes: parse the joined text instead.
             if (line.Words.Count == 0)
@@ -617,18 +922,42 @@ namespace CastRightCatchInvManagement
 
             string item = GetBucket(buckets, "item");
             string desc = GetBucket(buckets, "desc");
+            // Some layouts put the product name in the item/activity column.
+            if (desc.Length == 0 && item.Length > 0 && !LooksLikeItemCode(item))
+                desc = item;
             var hit = MatchItem(item, desc, items);
+            string csRaw = GetBucket(buckets, "cs");
+            string volRaw = GetBucket(buckets, "vol");
+            // "17 Cases" / "50 CASE" keep cases; a bare QTY with a per-lb price is pounds.
+            SplitQtyUom(csRaw, ref csRaw, ref volRaw);
             var parsed = new PurchaseLine
             {
-                ItemCode = hit?.Code ?? item,
+                ItemCode = hit?.Code ?? (LooksLikeItemCode(item) ? item : ""),
                 Description = hit?.Name.Length > 0 ? hit.Name : desc,
-                Coo = hit?.Coo ?? GetBucket(buckets, "coo"),
+                Coo = hit?.Coo.Length > 0 ? hit.Coo : GetBucket(buckets, "coo"),
                 PackSize = GetBucket(buckets, "pack"),
-                Cases = Qty(GetBucket(buckets, "cs")),
-                Volume = Qty(GetBucket(buckets, "vol")),
-                Price = Money(GetBucket(buckets, "price"))
+                Cases = Qty(csRaw),
+                Volume = Qty(volRaw),
+                Price = Money(GetBucket(buckets, "price")),
+                LotNumber = CleanLot(GetBucket(buckets, "lot")),
+                PoNumber = FirstCrcPo(GetBucket(buckets, "po") + " " + line.Text)
             };
             string amount = Money(GetBucket(buckets, "amount"));
+            if (amount.Length > 0)
+                parsed.TotalCost = amount;
+            // Unit cost sometimes lands in the LBS column; money is not pounds.
+            string volCell = GetBucket(buckets, "vol");
+            if (volCell.Contains('$'))
+            {
+                if (parsed.Price.Length == 0)
+                    parsed.Price = Money(volCell);
+                parsed.Volume = "";
+            }
+            else if (parsed.Volume.Length > 0 && parsed.Price.Length > 0 && parsed.Volume == parsed.Price)
+                parsed.Volume = "";
+            PromoteQtyToVolume(parsed, hasVolColumn, line.Text);
+            FillMissingNumbers(parsed, line.Text, items);
+            ExtractLeadingItemCode(parsed);
             // Some invoices only print extension amount; derive price / lb from weight.
             if (parsed.Price.Length == 0 && amount.Length > 0)
             {
@@ -637,22 +966,29 @@ namespace CastRightCatchInvManagement
                 // Guard against divide-by-zero when the PDF has an amount but no weight.
                 if (lbs > 0 && total > 0)
                     parsed.Price = (total / lbs).ToString("0.####", CultureInfo.InvariantCulture);
+                // Freight lines often have a lump amount and no pounds.
+                else if (total > 0 && lbs <= 0 && parsed.Cases.Length == 0)
+                {
+                    parsed.Cases = "1";
+                    parsed.Price = amount;
+                }
             }
 
             // Need a product identity to save the line.
             if (parsed.ItemCode.Length == 0 && parsed.Description.Length == 0)
                 return null;
             // A name with no qty or price is likely a wrapped description, not a new line.
-            if (parsed.Volume.Length == 0 && parsed.Cases.Length == 0 && parsed.Price.Length == 0)
+            if (parsed.Volume.Length == 0 && parsed.Cases.Length == 0 &&
+                parsed.Price.Length == 0 && amount.Length == 0)
                 return null;
             return parsed;
         }
 
-        /// <summary>Assign a word to the nearest header column within 48 PDF units.</summary>
+        /// <summary>Assign a word to the nearest header column within 96 PDF units.</summary>
         private static string NearestColumn(List<(string Kind, double X)> columns, double x)
         {
             string kind = "";
-            double best = 48;
+            double best = 96;
             foreach (var column in columns)
             {
                 double dist = Math.Abs(column.X - x);
@@ -670,11 +1006,12 @@ namespace CastRightCatchInvManagement
         private static PurchaseLine? ParseItemLine(string text, List<ItemHit> items)
         {
             var hit = MatchItemInText(text, items);
-            var numbers = Regex.Matches(text, @"\$?\d{1,3}(?:,\d{3})*(?:\.\d+)?|\d+\.\d+")
+            string numeric = Regex.Replace(text, @"\b\d{1,2}\s*[xX/-]\s*\d{1,2}\b", " ");
+            var numbers = Regex.Matches(numeric, @"(?<![A-Za-z])\$?\d{1,3}(?:,\d{3})*(?:\.\d+)?|\d+\.\d+")
                 .Select(match => match.Value.Trim())
                 .Where(value => !LooksLikeDateToken(value))
                 .Select(value => PurchaseLineRow.ParseNumber(value))
-                .Where(n => n > 0)
+                .Where(n => n > 0 && n < 100000)
                 .ToList();
             // Without a known item, a single number is not enough to guess qty and price.
             if (hit == null && numbers.Count < 2)
@@ -693,7 +1030,7 @@ namespace CastRightCatchInvManagement
             if (desc.Length == 0)
                 desc = StripLeadingCode(text, hit?.Code);
 
-            return new PurchaseLine
+            var parsed = new PurchaseLine
             {
                 ItemCode = hit?.Code ?? "",
                 Description = desc,
@@ -702,6 +1039,9 @@ namespace CastRightCatchInvManagement
                 Volume = volume > 0 ? volume.ToString("0.###", CultureInfo.InvariantCulture) : "",
                 Price = price > 0 ? price.ToString("0.####", CultureInfo.InvariantCulture) : ""
             };
+            StampPoAndLot(parsed, text);
+            InferPackAndCoo(parsed, text);
+            return parsed;
         }
 
         /// <summary>Guess cases, volume, and price from the numbers on an invoice row.</summary>
@@ -860,20 +1200,23 @@ namespace CastRightCatchInvManagement
                     return dated;
             }
 
-            foreach (var line in lines)
+            for (int i = 0; i < lines.Count; i++)
             {
                 // Label and date are often on the same visual line with extra words between.
-                if (!labels.Any(label => Regex.IsMatch(line.Text, label, RegexOptions.IgnoreCase)))
+                if (!labels.Any(label => Regex.IsMatch(lines[i].Text, label, RegexOptions.IgnoreCase)))
                     continue;
                 // Date on the same visual line as the label, with extra words between.
-                if (TryFindDate(line.Text, out var dated))
+                if (TryFindDate(lines[i].Text, out var dated))
+                    return dated;
+                // Rally-style headers put "Date" on one line and "Nov 16,2026" on the next.
+                if (i + 1 < lines.Count && TryFindDate(lines[i + 1].Text, out dated))
                     return dated;
             }
 
             return null;
         }
 
-        /// <summary>Parse the first MM/DD/YYYY-style token on a line.</summary>
+        /// <summary>Parse the first date token: numeric, month-name, or 08-Nov-26.</summary>
         private static bool TryFindDate(string text, out DateTime date)
         {
             date = default;
@@ -884,7 +1227,189 @@ namespace CastRightCatchInvManagement
                     return true;
             }
 
+            var monthName = Regex.Match(
+                text,
+                @"\b(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+\d{1,2},?\s*\d{4}\b",
+                RegexOptions.IgnoreCase);
+            if (monthName.Success &&
+                DateTime.TryParse(monthName.Value, CultureInfo.InvariantCulture,
+                    DateTimeStyles.AllowWhiteSpaces, out date))
+                return true;
+
+            var dayMonth = Regex.Match(
+                text,
+                @"\b\d{1,2}[- ](?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)[- ]\d{2,4}\b",
+                RegexOptions.IgnoreCase);
+            if (dayMonth.Success &&
+                DateTime.TryParse(dayMonth.Value.Replace("-", " "), CultureInfo.InvariantCulture,
+                    DateTimeStyles.AllowWhiteSpaces, out date))
+                return true;
+
             return false;
+        }
+
+        /// <summary>First CRC26-10194-style PO in the text, used as the purchase key.</summary>
+        private static string FirstCrcPo(string? text)
+        {
+            var match = Regex.Match(text ?? "", @"\bCRC?\d{2}-\d+[A-Z]?\b", RegexOptions.IgnoreCase);
+            if (!match.Success)
+                return "";
+            string value = match.Value.ToUpperInvariant();
+            // Filenames sometimes use CR26-10217 for a CRC26 PO.
+            if (value.StartsWith("CR", StringComparison.Ordinal) &&
+                !value.StartsWith("CRC", StringComparison.Ordinal))
+                value = "CRC" + value[2..];
+            return value;
+        }
+
+        /// <summary>True when a numeric token looks like a catalog/product code, not a quantity.</summary>
+        private static bool LooksLikeItemCode(string value)
+        {
+            value = (value ?? "").Trim();
+            return value.Length >= 4 &&
+                   Regex.IsMatch(value, @"^[A-Z0-9][A-Z0-9\-]{2,}$", RegexOptions.IgnoreCase) &&
+                   !Regex.IsMatch(value, @"^\d+[.,]\d+$");
+        }
+
+        /// <summary>Pull CASE/LBS off a qty cell so 50 CASE stays cases and 700 LBS becomes volume.</summary>
+        private static void SplitQtyUom(string raw, ref string csRaw, ref string volRaw)
+        {
+            var match = Regex.Match(
+                raw ?? "",
+                @"^(\d[\d,.]*)\s*(cases?|cs|ctn|pallets?)?\s*$",
+                RegexOptions.IgnoreCase);
+            if (!match.Success)
+                return;
+            csRaw = match.Groups[1].Value;
+            string uom = match.Groups[2].Value;
+            if (uom.StartsWith("pallet", StringComparison.OrdinalIgnoreCase) && volRaw.Length == 0)
+                csRaw = match.Groups[1].Value;
+        }
+
+        /// <summary>
+        /// Seafood invoices often print pounds in QTY with no weight column.
+        /// Keep a small integer next to CASE as cases; otherwise treat it as volume.
+        /// </summary>
+        private static void PromoteQtyToVolume(PurchaseLine parsed, bool hasVolColumn, string rowText)
+        {
+            // A real weight column already holds pounds.
+            if (hasVolColumn && parsed.Volume.Length > 0)
+                return;
+            decimal cs = PurchaseLineRow.ParseNumber(parsed.Cases);
+            decimal vol = PurchaseLineRow.ParseNumber(parsed.Volume);
+            decimal price = PurchaseLineRow.ParseNumber(parsed.Price);
+            // Volume already filled from an LBS cell.
+            if (vol > 0)
+                return;
+            // "50 CASE" is a case count even when a per-lb price is on the same row.
+            if (Regex.IsMatch(rowText ?? "", @"\b(cases?|cs|ctn)\b", RegexOptions.IgnoreCase))
+                return;
+            // Per-lb price with a larger qty: that qty is pounds (PENI 162 @ 12.25).
+            if (cs > 0 && parsed.Volume.Length == 0 && (cs > 80 || (price > 0 && price < 80)))
+            {
+                parsed.Volume = parsed.Cases;
+                if (cs > 80 || cs != Math.Truncate(cs))
+                    parsed.Cases = "";
+            }
+        }
+
+        /// <summary>True when this line continues the previous product (pack, MSC, lot, PO).</summary>
+        private static bool IsWrapLine(string text)
+        {
+            text = (text ?? "").Trim();
+            if (text.Length == 0)
+                return false;
+            // A new product/charge row has its own money or case count.
+            if (Regex.IsMatch(text, @"\$\s*\d"))
+                return false;
+            if (Regex.IsMatch(text, @"\b\d{1,4}\s+CASE\b", RegexOptions.IgnoreCase))
+                return false;
+            if (Regex.IsMatch(text, @"^\d{4,}\b"))
+                return false;
+            if (Regex.IsMatch(text, @"\d{1,3}(?:,\d{3})+\.\d{2}\s*$"))
+                return false;
+            // Another table header is not a wrap of the last product.
+            if (HeaderHits(text) >= 2)
+                return false;
+            if (Regex.IsMatch(
+                    text,
+                    @"\b(all fresh|important:|all claims|liability|chain of custody|overdue accounts)\b",
+                    RegexOptions.IgnoreCase))
+                return false;
+            return text.Length < 90 ||
+                   Regex.IsMatch(
+                       text,
+                       @"\b(product of|msc|lb|lbs|po#|rls#|ord#|p/u:|lot)\b",
+                       RegexOptions.IgnoreCase);
+        }
+
+        /// <summary>Append wrap text onto the last product and pick up pack, COO, lot, and PO.</summary>
+        private static void ApplyWrap(PurchaseLine line, string text)
+        {
+            StampPoAndLot(line, text);
+            InferPackAndCoo(line, text);
+            string extra = Clean(text);
+            // Empty wrap (rare) should not add a blank description line.
+            if (extra.Length == 0)
+                return;
+            if (line.Description.Length == 0)
+                line.Description = extra;
+            else if (line.Description.IndexOf(extra, StringComparison.OrdinalIgnoreCase) < 0)
+                line.Description = line.Description + " " + extra;
+        }
+
+        /// <summary>Copy a CRC PO or lot token from row text onto the line when still blank.</summary>
+        private static void StampPoAndLot(PurchaseLine line, string text)
+        {
+            if (line.PoNumber.Length == 0)
+                line.PoNumber = FirstCrcPo(text);
+            if (line.LotNumber.Length == 0)
+                line.LotNumber = CleanLot(text);
+        }
+
+        /// <summary>Lot tokens look like CM26110542, not pack size or description fragments.</summary>
+        private static string CleanLot(string? text)
+        {
+            var lot = Regex.Match(
+                text ?? "",
+                @"\b([A-Z]{2,}\d{5,})\b",
+                RegexOptions.IgnoreCase);
+            if (!lot.Success)
+                return "";
+            string value = lot.Groups[1].Value.ToUpperInvariant();
+            return value.StartsWith("CRC", StringComparison.Ordinal) ? "" : value;
+        }
+
+        /// <summary>Read pack size (10/20, 3-4, 15X10) and origin country from row text.</summary>
+        private static void InferPackAndCoo(PurchaseLine line, string text)
+        {
+            if (line.PackSize.Length == 0 || Regex.IsMatch(line.PackSize, @"[A-Za-z]"))
+            {
+                var xPack = Regex.Match(text, @"\b(\d{1,2}\s*[xX]\s*\d{1,2})\b");
+                var hyphen = Regex.Match(text, @"\b(\d{1,2}\s*-\s*\d{1,2})\b");
+                var slash = Regex.Match(text, @"\b(\d{1,2})/(\d{1,2})\b");
+                if (xPack.Success)
+                    line.PackSize = Regex.Replace(xPack.Groups[1].Value, @"\s+", "");
+                else if (hyphen.Success)
+                    line.PackSize = Regex.Replace(hyphen.Groups[1].Value, @"\s+", "");
+                else if (slash.Success &&
+                         int.TryParse(slash.Groups[1].Value, out int a) &&
+                         int.TryParse(slash.Groups[2].Value, out int b) &&
+                         a >= 4 && b >= a && b <= 80)
+                    line.PackSize = a + "/" + b;
+                else if (Regex.IsMatch(line.PackSize, @"[A-Za-z]"))
+                    line.PackSize = "";
+            }
+
+            if (line.Coo.Length == 0)
+            {
+                var coo = Regex.Match(
+                    text,
+                    @"\b(?:product of\s+)?(CHILE|CANADA|NORWAY|SCOTLAND|ICELAND|ALASKA|USA|UNITED STATES)\b",
+                    RegexOptions.IgnoreCase);
+                if (coo.Success)
+                    line.Coo = coo.Groups[1].Value.ToUpperInvariant();
+            }
         }
 
         /// <summary>Return the first regex capture that is not a noise word such as Invoice or Date.</summary>
@@ -892,14 +1417,13 @@ namespace CastRightCatchInvManagement
         {
             foreach (string pattern in patterns)
             {
-                var match = Regex.Match(blob, pattern, RegexOptions.IgnoreCase);
-                // Try the next pattern when this label is missing from the PDF.
-                if (!match.Success)
-                    continue;
-                string value = match.Groups[1].Value.Trim().TrimEnd('.', ',');
-                // Skip captures that are just the label itself.
-                if (value.Length > 0 && !IsNoise(value))
-                    return value;
+                foreach (Match match in Regex.Matches(blob, pattern, RegexOptions.IgnoreCase))
+                {
+                    string value = match.Groups[1].Value.Trim().TrimEnd('.', ',');
+                    // Skip captures that are just the label itself or a nearby heading.
+                    if (value.Length >= 3 && !IsNoise(value) && !LooksLikePhone(value))
+                        return value;
+                }
             }
 
             return "";
@@ -934,30 +1458,299 @@ namespace CastRightCatchInvManagement
         private static bool LooksLikeHeader(string text) =>
             HasToken(text, "description") && HasToken(text, "item", "code", "product");
 
-        /// <summary>True when a line is totals, tax, freight, or footer text instead of a product.</summary>
-        private static bool IsTotalLine(string text)
+        /// <summary>True when a line is the invoice footer (amount due / remit), ending the item table.</summary>
+        private static bool IsEndRow(string text)
         {
             return Regex.IsMatch(
                 text,
-                @"\b(subtotal|total|balance|amount due|tax|gst|vat|freight|shipping|thank you|remit|page)\b",
+                @"\b(amount due|balance due|total due|invoice total|grand total|total incl|total us|total usd|total weight|please detach|please return|remit to|ways to pay|invoice comments|thank you|remittance|payment options|file information)\b",
+                RegexOptions.IgnoreCase);
+        }
+
+        /// <summary>
+        /// AQUA-style rows print a package total (50 CASE at $7.25) then lot splits
+        /// (22 / 809.7 lb and 28 / 998.12 lb) with no unit cost. Keep the splits, copy
+        /// the parent price, and drop the package-total row.
+        /// </summary>
+        private static void ExpandPackageSplits(PurchaseInvoiceDraft draft)
+        {
+            if (draft.Lines.Count < 2)
+                return;
+
+            var kept = new List<PurchaseLine>();
+            for (int i = 0; i < draft.Lines.Count; i++)
+            {
+                var line = draft.Lines[i];
+                if (!IsPackageParent(line))
+                {
+                    kept.Add(line);
+                    continue;
+                }
+
+                var kids = new List<PurchaseLine>();
+                int j = i + 1;
+                while (j < draft.Lines.Count && IsPackageChild(line, draft.Lines[j]))
+                {
+                    var child = draft.Lines[j];
+                    if (child.Price.Length == 0)
+                        child.Price = line.Price;
+                    if (child.PackSize.Length == 0)
+                        child.PackSize = line.PackSize;
+                    if (child.ItemCode.Length == 0)
+                        child.ItemCode = line.ItemCode;
+                    if (child.Description.Length == 0)
+                        child.Description = line.Description;
+                    if (child.PoNumber.Length == 0)
+                        child.PoNumber = line.PoNumber;
+                    kids.Add(child);
+                    j++;
+                }
+
+                if (kids.Count > 0)
+                {
+                    decimal parentCs = PurchaseLineRow.ParseNumber(line.Cases);
+                    decimal kidCs = 0;
+                    foreach (var kid in kids)
+                        kidCs += PurchaseLineRow.ParseNumber(kid.Cases);
+                    if (parentCs > 0 && kidCs > 0)
+                    {
+                        draft.PackageExpected = parentCs;
+                        draft.PackageFound = kidCs;
+                    }
+
+                    decimal parentAmount = PurchaseLineRow.ParseNumber(line.TotalCost);
+                    if (parentAmount > 0 && draft.InvoiceTotal == null)
+                        draft.InvoiceTotal = parentAmount;
+
+                    kept.AddRange(kids);
+                    i = j - 1;
+                }
+                else
+                    kept.Add(line);
+            }
+
+            draft.Lines.Clear();
+            draft.Lines.AddRange(kept);
+        }
+
+        /// <summary>New Purchase has no lot column; keep the vendor lot on the description so splits stay distinct.</summary>
+        private static void AppendLotToDescription(PurchaseInvoiceDraft draft)
+        {
+            foreach (var line in draft.Lines)
+            {
+                if (line.LotNumber.Length == 0)
+                    continue;
+                if (line.Description.IndexOf(line.LotNumber, StringComparison.OrdinalIgnoreCase) >= 0)
+                    continue;
+                line.Description = (line.Description + " " + line.LotNumber).Trim();
+            }
+        }
+
+        /// <summary>True when this row is a package total: cases and unit cost, no lot or pounds.</summary>
+        private static bool IsPackageParent(PurchaseLine line)
+        {
+            decimal cs = PurchaseLineRow.ParseNumber(line.Cases);
+            decimal vol = PurchaseLineRow.ParseNumber(line.Volume);
+            decimal price = PurchaseLineRow.ParseNumber(line.Price);
+            return cs > 0 &&
+                   price > 0 &&
+                   vol <= 0 &&
+                   string.IsNullOrWhiteSpace(line.LotNumber);
+        }
+
+        /// <summary>True when this row is a lot/weight split of the package-total row above it.</summary>
+        private static bool IsPackageChild(PurchaseLine parent, PurchaseLine child)
+        {
+            decimal cs = PurchaseLineRow.ParseNumber(child.Cases);
+            decimal vol = PurchaseLineRow.ParseNumber(child.Volume);
+            decimal price = PurchaseLineRow.ParseNumber(child.Price);
+            decimal parentPrice = PurchaseLineRow.ParseNumber(parent.Price);
+            if (cs <= 0)
+                return false;
+            if (price > 0 && parentPrice > 0 && Math.Abs(price - parentPrice) > 0.0001m)
+                return false;
+            if (string.IsNullOrWhiteSpace(child.LotNumber) && vol <= 0)
+                return false;
+            return SameProduct(parent, child);
+        }
+
+        /// <summary>True when two rows are the same fish, ignoring pack-size and lot text.</summary>
+        private static bool SameProduct(PurchaseLine a, PurchaseLine b)
+        {
+            if (a.ItemCode.Length > 0 &&
+                b.ItemCode.Length > 0 &&
+                a.ItemCode.Equals(b.ItemCode, StringComparison.OrdinalIgnoreCase))
+                return true;
+
+            string da = ProductKey(a.Description);
+            string db = ProductKey(b.Description);
+            if (da.Length < 8 || db.Length < 8)
+                return false;
+            if (da.StartsWith(db, StringComparison.Ordinal) ||
+                db.StartsWith(da, StringComparison.Ordinal))
+                return true;
+            return TextMatch.Score(a.Description, b.Description) >= 70;
+        }
+
+        /// <summary>Letters-only description used to match a package total to its lot splits.</summary>
+        private static string ProductKey(string? desc)
+        {
+            string text = Regex.Replace(desc ?? "", @"\b\d+\s*-\s*\d+\b", " ");
+            text = Regex.Replace(text, @"\bx\s*\d+\s*lbs?\b", " ", RegexOptions.IgnoreCase);
+            text = Regex.Replace(text, @"[^A-Za-z]+", " ");
+            return Regex.Replace(text, @"\s+", " ").Trim().ToLowerInvariant();
+        }
+
+        /// <summary>Read the invoice total from Total Incl. Tax, then other total labels, then Subtotal.</summary>
+        private static void CaptureInvoiceTotal(PurchaseInvoiceDraft draft, List<PdfLine> lines)
+        {
+            decimal? labeled = null;
+            decimal? subtotal = null;
+            foreach (var line in lines)
+            {
+                decimal? money = LastMoney(line.Text);
+                if (money == null)
+                    continue;
+                if (Regex.IsMatch(
+                        line.Text,
+                        @"\b(total\s+incl|invoice\s+total|grand\s+total|amount\s+due|total\s+due|total\s+usd)\b",
+                        RegexOptions.IgnoreCase))
+                    labeled = money;
+                else if (Regex.IsMatch(line.Text, @"\bsubtotal\b", RegexOptions.IgnoreCase))
+                    subtotal = money;
+            }
+
+            draft.InvoiceTotal = labeled ?? subtotal;
+        }
+
+        /// <summary>Last $ amount on a visual line, so a label plus total still yields the total.</summary>
+        private static decimal? LastMoney(string text)
+        {
+            decimal? last = null;
+            foreach (Match match in Regex.Matches(
+                         text ?? "",
+                         @"\$\s*(\d{1,3}(?:,\d{3})*(?:\.\d+)?|\d+\.\d+)"))
+            {
+                decimal n = PurchaseLineRow.ParseNumber(match.Groups[1].Value);
+                if (n > 0)
+                    last = n;
+            }
+
+            return last;
+        }
+
+        /// <summary>
+        /// Compare imported line amounts (pounds × unit cost) to the invoice total, and
+        /// package splits to the parent case count. A mismatch is a review warning, not a parse error.
+        /// </summary>
+        private static void CheckLineTotals(PurchaseInvoiceDraft draft)
+        {
+            decimal lineSum = 0;
+            foreach (var line in draft.Lines)
+            {
+                decimal vol = PurchaseLineRow.ParseNumber(line.Volume);
+                decimal price = PurchaseLineRow.ParseNumber(line.Price);
+                if (vol > 0 && price > 0)
+                    lineSum += vol * price;
+            }
+
+            draft.LinesTotal = lineSum;
+            var parts = new List<string>();
+            if (draft.PackageExpected is decimal expectedCs &&
+                draft.PackageFound is decimal foundCs &&
+                Math.Abs(expectedCs - foundCs) > 0.001m)
+            {
+                parts.Add(
+                    "Package counts (" +
+                    foundCs.ToString("0.###", CultureInfo.InvariantCulture) +
+                    ") do not add up to " +
+                    expectedCs.ToString("0.###", CultureInfo.InvariantCulture) +
+                    ".");
+            }
+
+            if (draft.InvoiceTotal is decimal invoiceTotal && invoiceTotal > 0 && lineSum > 0)
+            {
+                decimal roundedLines = decimal.Round(lineSum, 2, MidpointRounding.AwayFromZero);
+                decimal roundedInvoice = decimal.Round(invoiceTotal, 2, MidpointRounding.AwayFromZero);
+                if (Math.Abs(roundedLines - roundedInvoice) > 0.05m)
+                {
+                    parts.Add(
+                        "Line totals " + MoneyFormat.Display(roundedLines) +
+                        " do not match the invoice total " + MoneyFormat.Display(roundedInvoice) +
+                        ".");
+                }
+            }
+
+            if (parts.Count == 0)
+                return;
+            draft.TotalsMismatch = true;
+            draft.ReviewMessage = string.Join(" ", parts) + " Double-check the work.";
+        }
+
+        /// <summary>Warn after import when package counts or line totals do not match the PDF.</summary>
+        internal static void WarnIfTotalsMismatch(IWin32Window? owner, PurchaseInvoiceDraft draft)
+        {
+            if (string.IsNullOrWhiteSpace(draft.ReviewMessage))
+                return;
+            MessageBox.Show(
+                owner,
+                draft.ReviewMessage,
+                "Import Invoice PDF",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Warning);
+        }
+
+        /// <summary>True when a line is a subtotal, tax, or page footer that is not a product.</summary>
+        private static bool IsSkipRow(string text)
+        {
+            return Regex.IsMatch(
+                text,
+                @"\b(subtotal|sub total|total charges|total tax|miscellaneous|gst|hst|vat|thank you|page\s+\d|customer po|overdue accounts|chain of custody|certification code)\b",
                 RegexOptions.IgnoreCase);
         }
 
         /// <summary>True for generic invoice words that should not be treated as a PO or party name.</summary>
         private static bool IsNoise(string value)
         {
-            value = value.Trim();
+            value = (value ?? "").Trim();
+            if (value.Length == 0)
+                return true;
             return value.Equals("date", StringComparison.OrdinalIgnoreCase) ||
                    value.Equals("invoice", StringComparison.OrdinalIgnoreCase) ||
                    value.Equals("total", StringComparison.OrdinalIgnoreCase) ||
                    value.Equals("page", StringComparison.OrdinalIgnoreCase) ||
                    value.Equals("no", StringComparison.OrdinalIgnoreCase) ||
-                   value.Equals("number", StringComparison.OrdinalIgnoreCase);
+                   value.Equals("number", StringComparison.OrdinalIgnoreCase) ||
+                   value.Equals("box", StringComparison.OrdinalIgnoreCase) ||
+                   value.Equals("cast", StringComparison.OrdinalIgnoreCase) ||
+                   value.Equals("bill", StringComparison.OrdinalIgnoreCase) ||
+                   value.Equals("sold", StringComparison.OrdinalIgnoreCase) ||
+                   value.Equals("ship", StringComparison.OrdinalIgnoreCase) ||
+                   value.Equals("to", StringComparison.OrdinalIgnoreCase) ||
+                   value.Equals("from", StringComparison.OrdinalIgnoreCase) ||
+                   value.Equals("order", StringComparison.OrdinalIgnoreCase) ||
+                   value.Equals("source", StringComparison.OrdinalIgnoreCase) ||
+                   value.Equals("miami", StringComparison.OrdinalIgnoreCase) ||
+                   value.Equals("rally", StringComparison.OrdinalIgnoreCase) ||
+                   value.Equals("llc", StringComparison.OrdinalIgnoreCase) ||
+                   value.Equals("inc", StringComparison.OrdinalIgnoreCase) ||
+                   value.Equals("net", StringComparison.OrdinalIgnoreCase) ||
+                   value.Equals("fob", StringComparison.OrdinalIgnoreCase) ||
+                   value.Equals("col", StringComparison.OrdinalIgnoreCase) ||
+                   value.Equals("ld", StringComparison.OrdinalIgnoreCase) ||
+                   value.Equals("urce", StringComparison.OrdinalIgnoreCase) ||
+                   value.Equals("were", StringComparison.OrdinalIgnoreCase) ||
+                   value.Equals("description", StringComparison.OrdinalIgnoreCase) ||
+                   value.Equals("n/a", StringComparison.OrdinalIgnoreCase);
         }
 
-        /// <summary>True when a numeric token is a date, not a quantity or price.</summary>
+        /// <summary>True when a capture is a phone number rather than an invoice or PO number.</summary>
+        private static bool LooksLikePhone(string value) =>
+            Regex.IsMatch(value, @"^\d{3}-\d{3,4}-\d{4}$");
+
+        /// <summary>True when a numeric token is a dated year, not a pack size like 10/20.</summary>
         private static bool LooksLikeDateToken(string value) =>
-            Regex.IsMatch(value, @"^\d{1,2}[./-]\d{1,2}([./-]\d{2,4})?$");
+            Regex.IsMatch(value, @"^\d{1,2}[./-]\d{1,2}[./-]\d{2,4}$");
 
         /// <summary>Remove a known item code and numbers so leftover text can be used as description.</summary>
         private static string StripLeadingCode(string text, string? code)
@@ -976,15 +1769,62 @@ namespace CastRightCatchInvManagement
         /// <summary>Format a parsed quantity, leaving zero as blank.</summary>
         private static string Qty(string value)
         {
-            decimal n = PurchaseLineRow.ParseNumber(value);
+            decimal n = FirstNumber(value);
             return n == 0 ? "" : n.ToString("0.###", CultureInfo.InvariantCulture);
         }
 
         /// <summary>Format a parsed money/rate cell, leaving zero as blank.</summary>
         private static string Money(string value)
         {
-            decimal n = PurchaseLineRow.ParseNumber(value);
+            decimal n = FirstNumber(value);
             return n == 0 ? "" : n.ToString("0.####", CultureInfo.InvariantCulture);
+        }
+
+        /// <summary>First numeric token in a cell, so "12.000 12.000" still yields 12.</summary>
+        private static decimal FirstNumber(string? value)
+        {
+            if (string.IsNullOrWhiteSpace(value))
+                return 0;
+            var match = Regex.Match(value, @"\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+\.\d+|\d+");
+            return match.Success ? PurchaseLineRow.ParseNumber(match.Value) : 0;
+        }
+
+        /// <summary>When columns missed qty/price, copy them from the free-text parse of the same row.</summary>
+        private static void FillMissingNumbers(PurchaseLine parsed, string text, List<ItemHit> items)
+        {
+            if (parsed.Cases.Length > 0 && parsed.Volume.Length > 0 && parsed.Price.Length > 0)
+                return;
+            var loose = ParseItemLine(text, items);
+            // Free-text parse did not see numbers either.
+            if (loose == null)
+                return;
+            if (parsed.Cases.Length == 0)
+                parsed.Cases = loose.Cases;
+            if (parsed.Volume.Length == 0 &&
+                PurchaseLineRow.ParseNumber(loose.Volume) < 100000 &&
+                !(loose.Volume == parsed.Cases &&
+                  Regex.IsMatch(text, @"\b(cases?|cs)\b", RegexOptions.IgnoreCase)))
+                parsed.Volume = loose.Volume;
+            if (parsed.Price.Length == 0)
+                parsed.Price = loose.Price;
+            if (parsed.ItemCode.Length == 0)
+                parsed.ItemCode = loose.ItemCode;
+        }
+
+        /// <summary>Invoice / SO captures without a digit are nearby words, not numbers.</summary>
+        private static string WithDigit(string value) =>
+            value.Any(char.IsDigit) ? value : "";
+
+        /// <summary>LION-style rows start with a 5+ digit product id before the description.</summary>
+        private static void ExtractLeadingItemCode(PurchaseLine parsed)
+        {
+            if (parsed.ItemCode.Length > 0)
+                return;
+            var match = Regex.Match(parsed.Description ?? "", @"^\s*(\d{5,})\b");
+            if (!match.Success)
+                return;
+            parsed.ItemCode = match.Groups[1].Value;
+            parsed.Description = Clean((parsed.Description ?? "")[match.Length..]);
         }
 
         /// <summary>Strip control characters and collapse whitespace from PDF-extracted text.</summary>
@@ -1013,7 +1853,7 @@ namespace CastRightCatchInvManagement
         private sealed record ItemHit(string Code, string Name, string Coo);
     }
 
-    /// <summary>Parsed vendor/customer invoice waiting for review on Create Invoice.</summary>
+    /// <summary>Parsed vendor/customer invoice waiting for review on New Purchase or Create Invoice.</summary>
     internal sealed class PurchaseInvoiceDraft
     {
         public string FileName { get; set; } = "";
@@ -1029,11 +1869,18 @@ namespace CastRightCatchInvManagement
         public string SoldTo { get; set; } = "";
         public string ShipTo { get; set; } = "";
         public string SoNumber { get; set; } = "";
+        public string ShipVia { get; set; } = "";
         public bool? Incoming { get; set; }
         public string Terms { get; set; } = "";
         public DateTime? InvoiceDate { get; set; }
         public DateTime? DueDate { get; set; }
         public DateTime? ShipDate { get; set; }
+        public decimal? InvoiceTotal { get; set; }
+        public decimal? LinesTotal { get; set; }
+        public decimal? PackageExpected { get; set; }
+        public decimal? PackageFound { get; set; }
+        public bool TotalsMismatch { get; set; }
+        public string? ReviewMessage { get; set; }
         public List<PurchaseLine> Lines { get; } = new();
     }
 }
