@@ -289,6 +289,123 @@ internal sealed partial class InventoryStore
         }
     }
 
+    /// <summary>
+    /// Live-only tables that hold people, PDFs, bank links, and sessions.
+    /// Company settings (<c>app_settings</c>, <c>admin_smtp</c>) are not in this list.
+    /// </summary>
+    private static readonly string[] LiveDataTables =
+    {
+        "stored_pdfs",
+        "bank_accounts",
+        "app_accounts",
+        "app_users",
+        "app_prefs",
+        "app_sessions",
+        "login_attempts",
+        "access_groups"
+    };
+
+    /// <summary>
+    /// Wipes inventory rows, stored PDFs, bank links, users, sessions, and extra archive files.
+    /// Keeps company settings, SMTP, the TLS certificate, and host-settings.json.
+    /// Recreates empty Admin and IT access groups. Callers must stop the TLS host first.
+    /// </summary>
+    public void ClearAllData()
+    {
+        lock (_gate)
+        {
+            WipeDatabase(archive: false);
+            WipeDatabase(archive: true);
+            Roles.Replace(Array.Empty<string>(), Array.Empty<string>());
+            DeleteExtraArchiveFiles();
+        }
+    }
+
+    /// <summary>Deletes every row on one side (live or archive), then vacuums. Live keeps settings tables.</summary>
+    private void WipeDatabase(bool archive)
+    {
+        using var db = Open(archive);
+        using var tx = db.BeginTransaction();
+        using var cmd = db.CreateCommand();
+        cmd.Transaction = tx;
+
+        IEnumerable<string> tables = archive
+            ? Schema.ProcessTables
+            : Schema.All.Concat(LiveDataTables);
+
+        bool hasSequence = HasSqliteSequence(cmd);
+        foreach (var table in tables)
+        {
+            cmd.Parameters.Clear();
+            cmd.CommandText = $"DELETE FROM {Quote(table)};";
+            cmd.Exec(_engine);
+            if (hasSequence)
+                ResetSqliteSequence(cmd, table);
+        }
+
+        if (!archive)
+            SeedAccessGroups(cmd);
+
+        tx.Commit();
+        cmd.Transaction = null;
+        cmd.Parameters.Clear();
+        cmd.CommandText = "VACUUM;";
+        cmd.Exec(_engine);
+    }
+
+    /// <summary>True when this connection has sqlite_sequence (AUTOINCREMENT has been used).</summary>
+    private bool HasSqliteSequence(DbCommand cmd)
+    {
+        cmd.Parameters.Clear();
+        cmd.CommandText =
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_sequence' LIMIT 1;";
+        object? found = cmd.Scalar(_engine);
+        return found != null && found is not DBNull;
+    }
+
+    /// <summary>Restarts AUTOINCREMENT for <paramref name="table"/>.</summary>
+    private void ResetSqliteSequence(DbCommand cmd, string table)
+    {
+        cmd.Parameters.Clear();
+        cmd.CommandText = "DELETE FROM sqlite_sequence WHERE name = $name;";
+        cmd.AddParam("$name", table);
+        cmd.Exec(_engine);
+    }
+
+    /// <summary>Deletes dated extra old_inventory files; keeps the working archive file (now empty).</summary>
+    private void DeleteExtraArchiveFiles()
+    {
+        if (_engine is not SqliteStoreEngine sqlite)
+            return;
+
+        sqlite.CheckpointArchive();
+        string working = sqlite.ArchivePath;
+        foreach (var file in ListOldDatabaseFiles())
+        {
+            if (string.Equals(file, working, StringComparison.OrdinalIgnoreCase))
+                continue;
+            TryDeleteFile(file);
+            TryDeleteFile(file + "-wal");
+            TryDeleteFile(file + "-shm");
+        }
+    }
+
+    /// <summary>Best-effort file delete so a locked extra archive does not abort the wipe.</summary>
+    private static void TryDeleteFile(string path)
+    {
+        try
+        {
+            if (File.Exists(path))
+                File.Delete(path);
+        }
+        catch (IOException)
+        {
+        }
+        catch (UnauthorizedAccessException)
+        {
+        }
+    }
+
     /// <summary>Reads app_settings; secrets are revealed for admins or omitted for everyone else.</summary>
     public Dictionary<string, string> ReadSettings(bool revealSecrets = false)
     {

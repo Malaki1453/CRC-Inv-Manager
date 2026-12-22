@@ -12,7 +12,9 @@ internal sealed partial class InventoryStore
         "External Id",
         "Type",
         "Vendor Code",
-        "PO #"
+        "PO #",
+        "Status",
+        "Category"
     };
 
     /// <summary>Linked Plaid accounts with decrypted tokens for host-side sync only.</summary>
@@ -78,7 +80,9 @@ internal sealed partial class InventoryStore
                 ["Type"] = string.IsNullOrWhiteSpace(row.Type)
                     ? (row.Amount >= 0 ? "Deposit" : "Withdrawal")
                     : row.Type,
-                [Schema.RecordStatus] = Schema.RecordLive
+                [Schema.RecordStatus] = Schema.RecordLive,
+                ["Status"] = string.IsNullOrWhiteSpace(invoice) ? "Unmatched" : "Matched",
+                ["Category"] = "Not categorized"
             });
             added++;
         }

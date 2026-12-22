@@ -1,0 +1,32 @@
+#!/bin/sh
+# Stop crc-inventory, then wipe inventory data / PDFs / users (keeps company settings).
+set -e
+
+PREFIX="/opt/crc-inventory"
+DATA="/var/lib/crc-inventory"
+BIN="$PREFIX/CrcInventoryServer"
+
+if [ ! -x "$BIN" ]; then
+    echo "CrcInventoryServer is not installed at $BIN." >&2
+    exit 1
+fi
+
+echo "Stopping crc-inventory so the database can be cleared…"
+systemctl stop crc-inventory || true
+
+set +e
+"$BIN" --data "$DATA" --clear
+code=$?
+set -e
+
+if [ "$code" -eq 0 ]; then
+    echo
+    echo "crc-inventory was left stopped."
+    echo "Create the first IT user, then start:"
+    echo "  sudo $BIN --data $DATA --bootstrap --user NAME"
+    echo "  sudo serverStart"
+else
+    echo
+    echo "Clear did not finish. Start the service again with: sudo serverStart"
+fi
+exit "$code"

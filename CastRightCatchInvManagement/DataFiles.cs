@@ -29,6 +29,8 @@ namespace CastRightCatchInvManagement
         public const string StoredSalesOrdersFolderName = "Stored Sales Orders";
         public const string PdfKindInvoice = "invoice";
         public const string PdfKindInvoiceSource = "invoice_source";
+        /// <summary>Original invoice PDF kept while an edit waits in Review.</summary>
+        public const string PdfKindInvoicePrevious = "invoice_previous";
         public const string PdfKindSalesOrder = "sales_order";
         public const string PdfKindPurchase = "purchase";
         public const string PdfKindPurchaseInvoice = "purchase_invoice";
@@ -334,6 +336,43 @@ namespace CastRightCatchInvManagement
             return SaveStoredPdf(kind, key, fileName, content);
         }
 
+        /// <summary>
+        /// Copy the current invoice PDF to invoice_previous once, so a rejected Review
+        /// edit can put the old file back. A second save while still waiting keeps that original.
+        /// </summary>
+        public static void RememberInvoicePdf(string? key)
+        {
+            key = (key ?? "").Trim();
+            if (key.Length == 0 || HasStoredPdf(PdfKindInvoicePrevious, key))
+                return;
+            var stored = SqliteInventory.TryGetPdf(PdfKindInvoice, key);
+            if (stored == null || stored.Value.Content.Length == 0)
+                return;
+            SaveStoredPdf(
+                PdfKindInvoicePrevious,
+                key,
+                stored.Value.FileName,
+                stored.Value.Content);
+        }
+
+        /// <summary>Drop the Review backup for this invoice number.</summary>
+        public static void ForgetInvoicePdfBackup(string? key) =>
+            DeleteStoredPdf(PdfKindInvoicePrevious, key);
+
+        /// <summary>Replace the current invoice PDF with the Review backup. True when a backup existed.</summary>
+        public static bool RestoreInvoicePdfBackup(string? key)
+        {
+            key = (key ?? "").Trim();
+            if (key.Length == 0)
+                return false;
+            var stored = SqliteInventory.TryGetPdf(PdfKindInvoicePrevious, key);
+            if (stored == null || stored.Value.Content.Length == 0)
+                return false;
+            ReplaceStoredPdf(PdfKindInvoice, key, stored.Value.FileName, stored.Value.Content);
+            DeleteStoredPdf(PdfKindInvoicePrevious, key);
+            return true;
+        }
+
         /// <summary>Remove a stored PDF when the document number was renamed.</summary>
         public static void RetireStoredPdf(string kind, string? previousKey, string key)
         {
@@ -473,6 +512,47 @@ namespace CastRightCatchInvManagement
             return WritePdfViewFile(kind, Path.GetFileName(disk), bytes, key);
         }
 
+        /// <summary>Stored PDF bytes for this kind and number, or null when none is on file.</summary>
+        public static byte[]? TryLoadStoredPdfBytes(string kind, string key)
+        {
+            key = (key ?? "").Trim();
+            if (key.Length == 0 || !HasStore())
+                return null;
+
+            var stored = SqliteInventory.TryGetPdf(kind, key);
+            if (stored != null && stored.Value.Content.Length > 0)
+                return stored.Value.Content;
+
+            string? disk = FindPdfOnDisk(kind, key);
+            if (disk == null || !File.Exists(disk))
+                return null;
+            try
+            {
+                byte[] bytes = File.ReadAllBytes(disk);
+                return bytes.Length == 0 ? null : bytes;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// Write the stored PDF for this kind and number to destPath once.
+        /// Does not create a unique viewer temp name.
+        /// </summary>
+        public static bool TryExportStoredPdf(string kind, string key, string destPath)
+        {
+            byte[]? bytes = TryLoadStoredPdfBytes(kind, key);
+            if (bytes == null || string.IsNullOrWhiteSpace(destPath))
+                return false;
+            string? folder = Path.GetDirectoryName(destPath);
+            if (!string.IsNullOrWhiteSpace(folder))
+                Directory.CreateDirectory(folder);
+            File.WriteAllBytes(destPath, bytes);
+            return true;
+        }
+
         /// <summary>
         /// Open a stored PDF, or ask to create one when none is on file.
         /// Pass <paramref name="refresh"/> to redraw CRC letterhead PDFs so a newer logo is stored.
@@ -507,16 +587,17 @@ namespace CastRightCatchInvManagement
                 return;
             }
 
-            var ask = MessageBox.Show(
-                "No PDF was found for " + label + ".\n\nCreate a new one?",
-                "PDF",
-                MessageBoxButtons.YesNo,
-                MessageBoxIcon.Warning);
-            // User chose No: invoking create would still generate a PDF after they declined.
-            if (ask != DialogResult.Yes)
+            if (create != null)
+            {
+                create.Invoke();
                 return;
+            }
 
-            create?.Invoke();
+            MessageBox.Show(
+                "No PDF was found for " + label + ".",
+                "PDF",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Warning);
         }
 
         /// <summary>Find a leftover invoice or sales-order PDF on disk by document number.</summary>
@@ -1454,6 +1535,51 @@ namespace CastRightCatchInvManagement
                 return false;
             return GetRecord(invoice, "Vendor").Trim().Length > 0 &&
                    GetRecord(invoice, "Customer").Trim().Length == 0;
+        }
+
+        /// <summary>
+        /// Party key for bulk invoice select: customer or vendor code when present,
+        /// otherwise the name on the invoice row.
+        /// </summary>
+        internal static string InvoiceCompanyKey(Dictionary<string, string> invoice)
+        {
+            if (IsReceivedInvoice(invoice))
+            {
+                string code = GetRecordAny(invoice, "Vendor Code", "Vend ID").Trim();
+                if (code.Length > 0)
+                    return "V:" + code;
+                return "V:" + GetRecordAny(invoice, "Vendor", "Vendor Name").Trim();
+            }
+
+            string customerCode = GetRecordAny(invoice, "Customer Code", "Cust ID").Trim();
+            if (customerCode.Length > 0)
+                return "C:" + customerCode;
+            return "C:" + GetRecordAny(invoice, "Customer", "Customer Name").Trim();
+        }
+
+        /// <summary>True when both invoices belong to the same customer or the same vendor.</summary>
+        internal static bool InvoiceSameCompany(
+            Dictionary<string, string> left,
+            Dictionary<string, string> right)
+        {
+            string a = InvoiceCompanyKey(left);
+            string b = InvoiceCompanyKey(right);
+            return a.Length > 2 && a.Equals(b, StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// <summary>True when this issued invoice belongs to the customer master row.</summary>
+        internal static bool InvoiceMatchesCustomer(
+            Dictionary<string, string> invoice,
+            Dictionary<string, string> customer)
+        {
+            if (IsReceivedInvoice(invoice))
+                return false;
+            string customerCode = GetRecord(customer, "Code").Trim();
+            string invoiceCode = GetRecordAny(invoice, "Customer Code", "Cust ID").Trim();
+            if (customerCode.Length > 0 && invoiceCode.Length > 0)
+                return customerCode.Equals(invoiceCode, StringComparison.OrdinalIgnoreCase);
+            string invoiceName = GetRecordAny(invoice, "Customer", "Customer Name").Trim();
+            return PartyNameEquals(customer, invoiceName);
         }
 
         /// <summary>Letterhead block: business name (or Cast Right Catch Co.), address, and phone.</summary>
@@ -4295,7 +4421,12 @@ namespace CastRightCatchInvManagement
                         unrestricted: true);
                     // Issued invoice is now live: close the sales order even when create waited in Review.
                     if (table.Equals(Invoices, StringComparison.OrdinalIgnoreCase))
+                    {
                         CloseSalesOrderFromInvoice(after);
+                        ForgetInvoicePdfBackup(GetRecord(before, "Invoice #"));
+                        ForgetInvoicePdfBackup(GetRecord(after, "Invoice #"));
+                        ForgetInvoicePdfBackup(GetRecord(match, "Invoice #"));
+                    }
                 }
                 // Pending is a delete: remove the live row now that review accepted it.
                 else if (action.Equals("delete", StringComparison.OrdinalIgnoreCase))
@@ -4310,6 +4441,8 @@ namespace CastRightCatchInvManagement
                         ReleaseInvoicePayments(number);
                         var source = before.Count > 0 ? before : match;
                         ReopenSalesOrderFromInvoice(source);
+                        DeleteStoredPdf(PdfKindInvoice, number);
+                        ForgetInvoicePdfBackup(number);
                     }
 
                     long rowId = PendingStoredRowId(pending);
@@ -4358,6 +4491,7 @@ namespace CastRightCatchInvManagement
                         SqliteInventory.DeleteById(table, id);
                         break;
                     }
+                    DiscardInvoicePdfs(table, after, match);
                 }
                 // Rejecting a queued edit: restore Before Json as Live so the edit is undone.
                 else if (action.Equals("edit", StringComparison.OrdinalIgnoreCase))
@@ -4394,7 +4528,14 @@ namespace CastRightCatchInvManagement
             string newNumber = GetRecord(after, "Invoice #").Trim();
             if (newNumber.Length > 0 &&
                 !newNumber.Equals(oldNumber, StringComparison.OrdinalIgnoreCase))
+            {
                 DeleteStoredPdf(PdfKindInvoice, newNumber);
+                ForgetInvoicePdfBackup(newNumber);
+            }
+
+            if (RestoreInvoicePdfBackup(oldNumber))
+                return;
+
             if (!TryInvoiceDraft(before, out var draft) || draft.Lines.Count == 0)
                 return;
             if (draft.InvoiceNumber.Length == 0)
@@ -4406,6 +4547,21 @@ namespace CastRightCatchInvManagement
             catch
             {
             }
+        }
+
+        /// <summary>Drop stored invoice PDFs when a queued add is rejected.</summary>
+        private static void DiscardInvoicePdfs(
+            string table,
+            Dictionary<string, string> after,
+            Dictionary<string, string> match)
+        {
+            if (!table.Equals(Invoices, StringComparison.OrdinalIgnoreCase))
+                return;
+            string number = GetRecord(after, "Invoice #").Trim();
+            if (number.Length == 0)
+                number = GetRecord(match, "Invoice #").Trim();
+            DeleteStoredPdf(PdfKindInvoice, number);
+            ForgetInvoicePdfBackup(number);
         }
 
         /// <summary>True when this live row is the pending add/edit/delete, even if identity columns changed.</summary>

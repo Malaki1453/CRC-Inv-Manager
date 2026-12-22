@@ -13,12 +13,16 @@ namespace CastRightCatchInvManagement
             UiStyle.ApplyDataPage(this, "Invoices", lblTitle, btnUpload, dataGridView1);
             UiStyle.AddDataPageAction(this, "Import Invoice PDF", (_, _) => InvoicePdf.OpenImport());
             UiStyle.AddIdleSearchAction(this, "Import Invoice PDF", (_, _) => InvoicePdf.OpenImport());
+            dataGridView1.MultiSelect = true;
+            dataGridView1.SelectionMode = DataGridViewSelectionMode.FullRowSelect;
+            UiStyle.BindInvoiceSameCompanySelect(dataGridView1);
             UiStyle.BindRowEdit(
                 dataGridView1,
                 onEdit: null,
                 "Invoice",
                 "Edit",
                 ("Show PDF", record => UiStyle.ShowInvoicePdf(this, record)),
+                UiStyle.RowAction.Many("Review PDFs", _ => UiStyle.AttachInvoicePdfs(this, dataGridView1)),
                 new UiStyle.RowAction(
                     "Receive Payment",
                     ReceivePayment,

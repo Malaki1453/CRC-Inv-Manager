@@ -73,7 +73,13 @@ namespace CastRightCatchInvManagement
         private TextBox _companyPhone = null!;
         private TextBox _companyEmail = null!;
         private TextBox _paymentTerms = null!;
+        private TextBox _invoiceBankName = null!;
+        private TextBox _invoiceWireRouting = null!;
+        private TextBox _invoiceWireAccount = null!;
+        private TextBox _invoiceAchRouting = null!;
+        private TextBox _invoiceAchAccount = null!;
         private bool _syncingCompany;
+        private bool _syncingRemit;
         private bool _loadingVendorLookup;
         private ListBox _productConditions = null!;
         private ListBox _bankCategories = null!;
@@ -106,6 +112,7 @@ namespace CastRightCatchInvManagement
                 LoadBankFeed();
                 LoadSession();
                 LoadCompanyInfo();
+                LoadRemittance();
                 LoadNumbering();
                 LoadVendorTypes();
                 LoadProductConditions();
@@ -983,12 +990,14 @@ namespace CastRightCatchInvManagement
                 Height = 40,
                 Font = Theme.Body,
                 ForeColor = Theme.Muted,
-                Text = "Company information, document numbers, stay signed in, login email (SMTP), vendor types, product conditions, bank categories, and the live bank feed are administrator-only. They apply to everyone."
+                Text = "Company information, invoice remittance, document numbers, stay signed in, login email (SMTP), vendor types, product conditions, bank categories, and the live bank feed are administrator-only. They apply to everyone."
             };
             var session = new CardPanel { Dock = DockStyle.Top, Height = 168 };
             LayoutSessionCard(session);
             var company = new CardPanel { Dock = DockStyle.Top, Height = 280 };
             LayoutCompanyCard(company);
+            var remit = new CardPanel { Dock = DockStyle.Top, Height = 240 };
+            LayoutRemittanceCard(remit);
             var numbering = new CardPanel { Dock = DockStyle.Top, Height = 310 };
             LayoutNumberingCard(numbering);
             var minProfit = new CardPanel { Dock = DockStyle.Top, Height = 140 };
@@ -1024,6 +1033,9 @@ namespace CastRightCatchInvManagement
             var spacerNumbering = new Panel { Dock = DockStyle.Top, Height = 16, BackColor = Theme.Cream };
             host.Controls.Add(numbering);
             host.Controls.Add(spacerNumbering);
+            var spacerRemit = new Panel { Dock = DockStyle.Top, Height = 16, BackColor = Theme.Cream };
+            host.Controls.Add(remit);
+            host.Controls.Add(spacerRemit);
             var spacerCompany = new Panel { Dock = DockStyle.Top, Height = 16, BackColor = Theme.Cream };
             host.Controls.Add(company);
             host.Controls.Add(spacerCompany);
@@ -1994,6 +2006,110 @@ namespace CastRightCatchInvManagement
             AppState.Phone = _companyPhone.Text.Trim();
             AppState.CompanyEmail = _companyEmail.Text.Trim();
             AppState.PaymentTerms = _paymentTerms.Text.Trim();
+            AppLock.SaveSettings();
+        }
+
+        /// <summary>Bank, wire, and ACH printed at the bottom of customer invoices.</summary>
+        private void LayoutRemittanceCard(CardPanel card)
+        {
+            var heading = new Label
+            {
+                Text = "Invoice remittance",
+                Font = Theme.SectionTitle,
+                ForeColor = Theme.Navy,
+                Location = new Point(24, 14),
+                AutoSize = true
+            };
+            var hint = new Label
+            {
+                Text = "Printed under Wire Preferred on customer invoices. Leave a field blank to omit that line. These are not hardcoded.",
+                Font = Theme.Small,
+                ForeColor = Theme.Muted,
+                Location = new Point(24, 42),
+                Size = new Size(700, 28)
+            };
+            card.Controls.Add(heading);
+            card.Controls.Add(hint);
+
+            var lblBank = new Label { Text = "BANK NAME" };
+            Theme.StyleFieldLabel(lblBank);
+            _invoiceBankName = new TextBox();
+            Theme.StyleField(_invoiceBankName);
+            PlaceField(card, lblBank, _invoiceBankName, 24, 76, 640);
+
+            var lblWireRt = new Label { Text = "WIRE ROUTING" };
+            Theme.StyleFieldLabel(lblWireRt);
+            _invoiceWireRouting = new TextBox();
+            Theme.StyleField(_invoiceWireRouting);
+            PlaceField(card, lblWireRt, _invoiceWireRouting, 24, 124, 300);
+
+            var lblWireAc = new Label { Text = "WIRE ACCOUNT" };
+            Theme.StyleFieldLabel(lblWireAc);
+            _invoiceWireAccount = new TextBox();
+            Theme.StyleField(_invoiceWireAccount);
+            PlaceField(card, lblWireAc, _invoiceWireAccount, 344, 124, 320);
+
+            var lblAchRt = new Label { Text = "ACH ROUTING" };
+            Theme.StyleFieldLabel(lblAchRt);
+            _invoiceAchRouting = new TextBox();
+            Theme.StyleField(_invoiceAchRouting);
+            PlaceField(card, lblAchRt, _invoiceAchRouting, 24, 172, 300);
+
+            var lblAchAc = new Label { Text = "ACH ACCOUNT" };
+            Theme.StyleFieldLabel(lblAchAc);
+            _invoiceAchAccount = new TextBox();
+            Theme.StyleField(_invoiceAchAccount);
+            PlaceField(card, lblAchAc, _invoiceAchAccount, 344, 172, 320);
+
+            _invoiceBankName.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+            _invoiceWireAccount.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+            _invoiceAchAccount.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+            card.Resize += (_, _) =>
+            {
+                int wide = Math.Max(240, card.Width - 48);
+                _invoiceBankName.Width = wide;
+                int accountW = Math.Max(160, card.Width - 368);
+                _invoiceWireAccount.Width = accountW;
+                _invoiceAchAccount.Width = accountW;
+            };
+
+            _invoiceBankName.Leave += (_, _) => SaveRemittance();
+            _invoiceWireRouting.Leave += (_, _) => SaveRemittance();
+            _invoiceWireAccount.Leave += (_, _) => SaveRemittance();
+            _invoiceAchRouting.Leave += (_, _) => SaveRemittance();
+            _invoiceAchAccount.Leave += (_, _) => SaveRemittance();
+        }
+
+        /// <summary>Copy remittance fields into the Admin card without writing back.</summary>
+        private void LoadRemittance()
+        {
+            if (_invoiceBankName == null)
+                return;
+            _syncingRemit = true;
+            try
+            {
+                _invoiceBankName.Text = AppState.InvoiceBankName;
+                _invoiceWireRouting.Text = AppState.InvoiceWireRouting;
+                _invoiceWireAccount.Text = AppState.InvoiceWireAccount;
+                _invoiceAchRouting.Text = AppState.InvoiceAchRouting;
+                _invoiceAchAccount.Text = AppState.InvoiceAchAccount;
+            }
+            finally
+            {
+                _syncingRemit = false;
+            }
+        }
+
+        /// <summary>Write invoice remittance to the shared database.</summary>
+        private void SaveRemittance()
+        {
+            if (_syncingRemit || _invoiceBankName == null)
+                return;
+            AppState.InvoiceBankName = _invoiceBankName.Text.Trim();
+            AppState.InvoiceWireRouting = _invoiceWireRouting.Text.Trim();
+            AppState.InvoiceWireAccount = _invoiceWireAccount.Text.Trim();
+            AppState.InvoiceAchRouting = _invoiceAchRouting.Text.Trim();
+            AppState.InvoiceAchAccount = _invoiceAchAccount.Text.Trim();
             AppLock.SaveSettings();
         }
 

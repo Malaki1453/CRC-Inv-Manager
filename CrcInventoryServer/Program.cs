@@ -22,7 +22,8 @@ internal static class Program
         bool cli = HasFlag(args, "--help") || HasFlag(args, "-h") ||
             HasFlag(args, "--bootstrap") || HasFlag(args, "--fingerprint") ||
             HasFlag(args, "--console") || HasFlag(args, "--ui") ||
-            HasFlag(args, "--version") || HasFlag(args, "-v");
+            HasFlag(args, "--version") || HasFlag(args, "-v") ||
+            HasFlag(args, "--clear");
 
         // Help, bootstrap, fingerprint, and headless listen stay on the console.
         if (cli)
@@ -124,6 +125,10 @@ internal static class Program
         // First IT user must be created on the host; clients cannot do it.
         if (HasFlag(args, "--bootstrap"))
             return Bootstrap(data, Arg(args, "--user"), live, archive);
+
+        // Operator wipe: stop the TLS host first (sudo serverClear does that).
+        if (HasFlag(args, "--clear"))
+            return ClearDatabase(data, live, archive);
 
         // Operators need the pin to give clients without starting the listener.
         if (HasFlag(args, "--fingerprint"))
@@ -250,6 +255,69 @@ internal static class Program
         return 0;
     }
 
+    /// <summary>
+    /// Admin/IT host wipe: password, then two yes confirmations, then inventory/PDFs/users gone.
+    /// Company settings and SMTP stay. TLS cert and host-settings.json stay.
+    /// </summary>
+    private static int ClearDatabase(string data, string? live, string? archive)
+    {
+        var store = new InventoryStore(data, live, archive);
+
+        string username = (ReadLine("Username: ") ?? "").Trim();
+        if (username.Length == 0)
+        {
+            Console.Error.WriteLine("Username is required.");
+            return 1;
+        }
+
+        string password = ReadSecret("Password: ");
+        if (!store.TryGetAccountRecord(username, out var record) ||
+            !Passwords.Verify(password, record.PasswordHash, record.PasswordSalt))
+        {
+            Console.Error.WriteLine("Username or password is not valid.");
+            return 1;
+        }
+
+        bool allowed = record.IsAdmin || record.IsIt ||
+            store.Roles.IsAdmin(username) || store.Roles.IsIt(username);
+        if (!allowed)
+        {
+            Console.Error.WriteLine("Only an administrator or IT user can clear the database.");
+            return 1;
+        }
+
+        if (!ConfirmYes("Are you sure you want to clear the database of everything?"))
+        {
+            Console.WriteLine("Cancelled.");
+            return 1;
+        }
+
+        if (!ConfirmYes("This process is not reversible, are you completely positive you want to remove all the data?"))
+        {
+            Console.WriteLine("Cancelled.");
+            return 1;
+        }
+
+        store.ClearAllData();
+        Console.WriteLine("Cleared inventory data, stored PDFs, bank links, users, and sessions.");
+        Console.WriteLine("Company settings and login email (SMTP) were kept.");
+        Console.WriteLine("TLS certificate and host settings were left alone.");
+        Console.WriteLine("Create the first IT user:");
+        Console.WriteLine("  CrcInventoryServer --data \"" + store.Folder + "\" --bootstrap --user NAME");
+        Console.WriteLine("Then start the server (Linux: sudo serverStart).");
+        return 0;
+    }
+
+    /// <summary>Prints <paramref name="prompt"/> and requires a yes/y reply to continue.</summary>
+    private static bool ConfirmYes(string prompt)
+    {
+        Console.WriteLine(prompt);
+        Console.Write("Type yes to continue: ");
+        string answer = (Console.ReadLine() ?? "").Trim();
+        return answer.Equals("yes", StringComparison.OrdinalIgnoreCase) ||
+               answer.Equals("y", StringComparison.OrdinalIgnoreCase);
+    }
+
     /// <summary>Writes usage and flag descriptions to stdout.</summary>
     private static void PrintHelp()
     {
@@ -265,6 +333,7 @@ internal static class Program
               CrcInventoryServer
               CrcInventoryServer [--data FOLDER] [--live FOLDER] [--archive FOLDER] [--port 7443] [--bind 0.0.0.0]
               CrcInventoryServer --data FOLDER --bootstrap [--user NAME]
+              CrcInventoryServer --data FOLDER --clear
               CrcInventoryServer --data FOLDER --fingerprint
               CrcInventoryServer --ui
               CrcInventoryServer --version
@@ -285,6 +354,7 @@ internal static class Program
               sudo serverRestart
               sudo serverHelp
               sudo serverUpdate
+              sudo serverClear
 
             --data         Folder for admins.json, crc-server.pfx, crc.key, host-settings.json
                            Default: repo server-data when found, else ./data next to this binary
@@ -295,6 +365,9 @@ internal static class Program
             --console      Listen in this terminal (Windows GUI build; default on Linux)
             --ui           Console dashboard for a running host (service keeps running)
             --bootstrap    Create the first IT administrator
+            --clear        Wipe inventory data, PDFs, and users (password + two yes confirms).
+                           Keeps company settings and SMTP. Stop the service first
+                           (sudo serverClear). Then --bootstrap and start again.
             --fingerprint  Print the TLS certificate SHA-256 pin
             --version      Print this build's version
             --help         This text

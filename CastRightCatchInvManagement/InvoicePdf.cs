@@ -1852,7 +1852,7 @@ namespace CastRightCatchInvManagement
             }
         }
 
-        /// <summary>Write the PDF, invoices row, and optional source PDF, then open the viewer.</summary>
+        /// <summary>Redraw and store the PDF, write the invoices row and optional source PDF, then open the viewer.</summary>
         private MutateResult SaveInvoicePdf(InvoiceDraft draft, bool writeRow = true)
         {
             DateTime due = DataFiles.DueDateFromTerms(draft.ShipDate, draft.Terms);
@@ -1862,6 +1862,10 @@ namespace CastRightCatchInvManagement
                 draft.Lines.Any(line => line.ProductId.Length > 0 || line.Description.Length > 0))
                 SaveIncomingPurchase(draft);
 
+            string oldNumber = _editing ? _editInvoice.Trim() : draft.InvoiceNumber.Trim();
+            // Keep the live PDF so a rejected Review edit can put it back.
+            if (writeRow && _editing)
+                DataFiles.RememberInvoicePdf(oldNumber);
             // Renaming an invoice must drop the PDF stored under the old number.
             if (_editing)
                 DataFiles.RetireStoredPdf(DataFiles.PdfKindInvoice, _editInvoice, draft.InvoiceNumber);
@@ -1869,6 +1873,12 @@ namespace CastRightCatchInvManagement
             MutateResult result = MutateResult.Saved();
             if (writeRow)
                 result = DataFiles.UpsertInvoiceFromDraft(draft, due, _editing ? _editInvoice : null);
+            // Live save (or a failed write) does not need the Review backup.
+            if (writeRow && !result.Queued)
+            {
+                DataFiles.ForgetInvoicePdfBackup(oldNumber);
+                DataFiles.ForgetInvoicePdfBackup(draft.InvoiceNumber);
+            }
             // Keep the original imported PDF beside the generated invoice PDF.
             if (writeRow && _importPdf is { Length: > 0 })
             {

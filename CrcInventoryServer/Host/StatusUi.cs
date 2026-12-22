@@ -70,6 +70,8 @@ internal static class StatusUi
             Console.WriteLine("   sudo serverRestart");
             Console.WriteLine(" Update from GitHub with:");
             Console.WriteLine("   sudo serverUpdate");
+            Console.WriteLine(" Clear all data (keeps company settings) with:");
+            Console.WriteLine("   sudo serverClear");
             Console.WriteLine(" List commands with:");
             Console.WriteLine("   sudo serverHelp");
             Console.WriteLine();

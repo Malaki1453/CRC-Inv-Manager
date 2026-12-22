@@ -160,7 +160,7 @@ cp "$bin" "$PREFIX/CrcInventoryServer"
 chmod +x "$PREFIX/CrcInventoryServer"
 
 dir=$(dirname "$bin")
-for wrap in serverui serverStart serverStop serverRestart serverHelp serverUpdate; do
+for wrap in serverui serverStart serverStop serverRestart serverHelp serverUpdate serverClear; do
     if [ -f "$dir/$wrap" ]; then
         install -m 755 "$dir/$wrap" /usr/local/bin/"$wrap"
         install -m 755 "$dir/$wrap" "$PREFIX/$wrap"

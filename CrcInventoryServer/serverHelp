@@ -7,6 +7,7 @@ Cast Right Catch inventory server commands
   sudo serverStop      Stop crc-inventory
   sudo serverRestart   Stop then start crc-inventory
   sudo serverUpdate    Check GitHub for a newer Linux server zip and install it
+  sudo serverClear     Wipe inventory data, PDFs, and users (password + two yes confirms)
   sudo serverHelp      This list
 
 Service unit: crc-inventory

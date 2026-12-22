@@ -275,6 +275,11 @@ namespace CastRightCatchInvManagement
                 ["company_email"] = AppState.CompanyEmail ?? "",
                 ["ein"] = AppState.Ein ?? "",
                 ["payment_terms"] = AppState.PaymentTerms ?? "",
+                ["invoice_bank_name"] = AppState.InvoiceBankName ?? "",
+                ["invoice_wire_routing"] = AppState.InvoiceWireRouting ?? "",
+                ["invoice_wire_account"] = AppState.InvoiceWireAccount ?? "",
+                ["invoice_ach_routing"] = AppState.InvoiceAchRouting ?? "",
+                ["invoice_ach_account"] = AppState.InvoiceAchAccount ?? "",
                 ["sales_order_pattern"] = AppState.SalesOrderPattern ?? "",
                 ["sales_order_start"] = AppState.SalesOrderStart ?? "",
                 ["product_number_pattern"] = AppState.ProductNumberPattern ?? "",
@@ -313,6 +318,11 @@ namespace CastRightCatchInvManagement
             AppState.CompanyEmail = Get(shared, "company_email", AppState.CompanyEmail);
             AppState.Ein = Get(shared, "ein", AppState.Ein);
             AppState.PaymentTerms = Get(shared, "payment_terms", AppState.PaymentTerms);
+            AppState.InvoiceBankName = Get(shared, "invoice_bank_name", AppState.InvoiceBankName);
+            AppState.InvoiceWireRouting = Get(shared, "invoice_wire_routing", AppState.InvoiceWireRouting);
+            AppState.InvoiceWireAccount = Get(shared, "invoice_wire_account", AppState.InvoiceWireAccount);
+            AppState.InvoiceAchRouting = Get(shared, "invoice_ach_routing", AppState.InvoiceAchRouting);
+            AppState.InvoiceAchAccount = Get(shared, "invoice_ach_account", AppState.InvoiceAchAccount);
             AppState.SalesOrderPattern = Get(shared, "sales_order_pattern", AppState.SalesOrderPattern);
             AppState.SalesOrderStart = Get(shared, "sales_order_start", AppState.SalesOrderStart);
             AppState.ProductNumberPattern = Get(shared, "product_number_pattern", AppState.ProductNumberPattern);
@@ -434,6 +444,12 @@ namespace CastRightCatchInvManagement
         public static string CompanyEmail { get; set; } = "";
         public static string Ein { get; set; } = "";
         public static string PaymentTerms { get; set; } = "";
+        /// <summary>Bank name printed on customer invoices under Wire Preferred.</summary>
+        public static string InvoiceBankName { get; set; } = "";
+        public static string InvoiceWireRouting { get; set; } = "";
+        public static string InvoiceWireAccount { get; set; } = "";
+        public static string InvoiceAchRouting { get; set; } = "";
+        public static string InvoiceAchAccount { get; set; } = "";
         public static string SalesOrderPattern { get; set; } = "";
         public static string SalesOrderStart { get; set; } = "";
         public static string ProductNumberPattern { get; set; } = "";

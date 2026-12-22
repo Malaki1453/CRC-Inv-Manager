@@ -377,8 +377,53 @@ namespace CastRightCatchInvManagement
         /// <summary>Open the current Outlook app with this PDF attached so the user can finish and Send.</summary>
         private void SendPdf()
         {
-            if (!OutlookMail.TryCompose(_path, _title.Text, _kind, _key, out string error))
+            _send.Enabled = false;
+            bool ok;
+            string error;
+            try
+            {
+                var files = new List<(string Path, string? DisplayName)> { (_path, _title.Text) };
+                var draft = InvoiceSendDraft();
+                (ok, error) = WaitForm.Run(this, "Opening Outlook…", () =>
+                {
+                    bool opened;
+                    string err;
+                    if (!string.IsNullOrWhiteSpace(draft.Html))
+                        opened = OutlookMail.TryCompose(
+                            files,
+                            draft.Subject,
+                            draft.Html,
+                            draft.Plain,
+                            out err);
+                    else
+                        opened = OutlookMail.TryCompose(_path, _title.Text, _kind, _key, out err);
+                    return (opened, err);
+                });
+            }
+            catch
+            {
+                ToastAlert.Error(this, "Failed to open Outlook.");
+                return;
+            }
+            finally
+            {
+                if (!_send.IsDisposed)
+                    _send.Enabled = true;
+            }
+
+            if (!ok)
                 ToastAlert.Error(this, error);
+        }
+
+        /// <summary>Gold Star subject and HTML body for an invoice PDF; empty for other documents.</summary>
+        private InvoiceMail.Draft InvoiceSendDraft()
+        {
+            if (_kind != DataFiles.PdfKindInvoice)
+                return default;
+            var invoice = DataFiles.FindInvoice(_key);
+            if (invoice == null)
+                return default;
+            return InvoiceMail.Build(new[] { invoice });
         }
 
         /// <summary>Open the matching edit page with this document loaded, then close the viewer.</summary>

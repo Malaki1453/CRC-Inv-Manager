@@ -3,7 +3,7 @@ namespace CastRightCatchInvManagement
     /// <summary>
     /// Customer lookup (name, company, phone, balance). Always reads the live database.
     /// Toolbar Add Customer opens a blank record. Double-click a row for View Details
-    /// (identity and history). Right-click for Edit Customer.
+    /// (identity and history). Right-click for Create statement or Edit Customer.
     /// </summary>
     public partial class Customers : Form, INavigationPage
     {
@@ -23,7 +23,8 @@ namespace CastRightCatchInvManagement
                 dataGridView1,
                 AddCustomer.OpenEdit,
                 "Customer",
-                "Edit Customer");
+                "Edit Customer",
+                ("Create statement", CustomerStatementDocument.Show));
             DataFiles.DataChanged += LoadTable;
             LoadTable();
         }

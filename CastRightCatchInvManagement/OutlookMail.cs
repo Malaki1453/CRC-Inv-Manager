@@ -20,18 +20,79 @@ namespace CastRightCatchInvManagement
             string? key,
             out string error)
         {
+            return TryCompose(new[] { (pdfPath, displayName) }, kind, key, out error);
+        }
+
+        /// <summary>Open Outlook with every listed PDF attached so the user can finish and Send.</summary>
+        public static bool TryCompose(
+            IReadOnlyList<(string Path, string? DisplayName)> files,
+            string? kind,
+            string? key,
+            out string error)
+        {
             error = "";
             UiContext ??= SynchronizationContext.Current;
-            if (!File.Exists(pdfPath))
+            var attachments = new List<(string Path, string FileName)>();
+            var usedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var file in files)
             {
-                error = "The PDF could not be found.";
+                if (string.IsNullOrWhiteSpace(file.Path) || !File.Exists(file.Path))
+                    continue;
+                string fileName = UniqueAttachmentName(usedNames, AttachmentFileName(file.Path, file.DisplayName));
+                string attach = CopyForSend(file.Path, fileName) ?? file.Path;
+                attachments.Add((attach, fileName));
+            }
+
+            if (attachments.Count == 0)
+            {
+                error = files.Count > 1
+                    ? "The PDFs could not be found."
+                    : "The PDF could not be found.";
                 return false;
             }
 
-            string fileName = AttachmentFileName(pdfPath, displayName);
-            string attach = CopyForSend(pdfPath, fileName) ?? pdfPath;
-            string subject = Path.GetFileNameWithoutExtension(fileName);
-            return TryNewOutlook(attach, fileName, subject, out error);
+            string subject = ComposeSubject(attachments);
+            return TryNewOutlook(attachments, subject, "", "", "", out error);
+        }
+
+        /// <summary>Open Outlook with the PDFs attached and a prepared subject and body. To stays blank.</summary>
+        public static bool TryCompose(
+            IReadOnlyList<(string Path, string? DisplayName)> files,
+            string subject,
+            string htmlBody,
+            string plainBody,
+            out string error)
+        {
+            error = "";
+            UiContext ??= SynchronizationContext.Current;
+            var attachments = new List<(string Path, string FileName)>();
+            var usedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var file in files)
+            {
+                if (string.IsNullOrWhiteSpace(file.Path) || !File.Exists(file.Path))
+                    continue;
+                string fileName = UniqueAttachmentName(usedNames, AttachmentFileName(file.Path, file.DisplayName));
+                string attach = CopyForSend(file.Path, fileName) ?? file.Path;
+                attachments.Add((attach, fileName));
+            }
+
+            if (attachments.Count == 0)
+            {
+                error = files.Count > 1
+                    ? "The PDFs could not be found."
+                    : "The PDF could not be found.";
+                return false;
+            }
+
+            if (string.IsNullOrWhiteSpace(subject))
+                subject = ComposeSubject(attachments);
+            return TryNewOutlook(
+                attachments,
+                subject,
+                htmlBody,
+                plainBody,
+                PdfLetterhead.InvoiceEmail,
+                out error);
         }
 
         /// <summary>Document title as a .pdf file name, without the viewer’s temp hex prefix.</summary>
@@ -56,6 +117,32 @@ namespace CastRightCatchInvManagement
             return text.Trim(' ', '.');
         }
 
+        /// <summary>Keep attachment file names unique inside one email.</summary>
+        private static string UniqueAttachmentName(HashSet<string> used, string fileName)
+        {
+            string unique = fileName;
+            int n = 2;
+            while (!used.Add(unique))
+            {
+                unique = Path.GetFileNameWithoutExtension(fileName) + "-" + n + ".pdf";
+                n++;
+            }
+
+            return unique;
+        }
+
+        /// <summary>Subject from the attached file names, shortened when the list is long.</summary>
+        private static string ComposeSubject(List<(string Path, string FileName)> attachments)
+        {
+            var stems = new List<string>();
+            foreach (var item in attachments)
+                stems.Add(Path.GetFileNameWithoutExtension(item.FileName));
+            if (stems.Count == 1)
+                return stems[0];
+            string listed = string.Join(", ", stems);
+            return listed.Length <= 80 ? listed : stems.Count + " invoices";
+        }
+
         /// <summary>Copy into a send folder under the document name so Outlook is not sharing the WebView2 temp file.</summary>
         private static string? CopyForSend(string pdfPath, string fileName)
         {
@@ -69,7 +156,11 @@ namespace CastRightCatchInvManagement
                 SweepOldCopies(folder);
 
                 string dest = Path.Combine(folder, fileName);
-                File.Copy(pdfPath, dest, overwrite: true);
+                if (!string.Equals(
+                    Path.GetFullPath(pdfPath),
+                    Path.GetFullPath(dest),
+                    StringComparison.OrdinalIgnoreCase))
+                    File.Copy(pdfPath, dest, overwrite: true);
                 return dest;
             }
             catch
@@ -105,10 +196,16 @@ namespace CastRightCatchInvManagement
         /// so subject, body, and To stay editable, then the user clicks Send there.
         /// Launch olk.exe by name so Windows uses the app alias, not Outlook 2016.
         /// </summary>
-        private static bool TryNewOutlook(string pdfPath, string fileName, string subject, out string error)
+        private static bool TryNewOutlook(
+            List<(string Path, string FileName)> attachments,
+            string subject,
+            string htmlBody,
+            string plainBody,
+            string cc,
+            out string error)
         {
             error = "";
-            string? eml = WriteUnsentEml(pdfPath, fileName, subject);
+            string? eml = WriteUnsentEml(attachments, subject, htmlBody, plainBody, cc);
             if (eml == null)
             {
                 error = "Failed to prepare the email.";
@@ -117,12 +214,14 @@ namespace CastRightCatchInvManagement
 
             try
             {
+                var launched = DateTime.UtcNow;
                 System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
                 {
                     FileName = "olk.exe",
                     Arguments = "\"" + eml + "\"",
                     UseShellExecute = true
                 });
+                WaitUntilOutlookReady(launched);
                 return true;
             }
             catch
@@ -132,8 +231,48 @@ namespace CastRightCatchInvManagement
             }
         }
 
+        /// <summary>
+        /// Hold the wait spinner until the Outlook app process is running.
+        /// A short minimum keeps the circle visible when Outlook was already open.
+        /// </summary>
+        private static void WaitUntilOutlookReady(DateTime launchedUtc)
+        {
+            const int minMs = 700;
+            const int maxMs = 10000;
+            while ((DateTime.UtcNow - launchedUtc).TotalMilliseconds < maxMs)
+            {
+                int elapsed = (int)(DateTime.UtcNow - launchedUtc).TotalMilliseconds;
+                if (OlkProcessIsRunning() && elapsed >= minMs)
+                    return;
+                Thread.Sleep(100);
+            }
+        }
+
+        /// <summary>True when the current Outlook app (olk.exe) is running.</summary>
+        private static bool OlkProcessIsRunning()
+        {
+            try
+            {
+                foreach (var process in System.Diagnostics.Process.GetProcessesByName("olk"))
+                {
+                    if (!process.HasExited)
+                        return true;
+                }
+            }
+            catch
+            {
+            }
+
+            return false;
+        }
+
         /// <summary>X-Unsent: 1 so new Outlook shows Send instead of a read-only preview.</summary>
-        private static string? WriteUnsentEml(string pdfPath, string fileName, string subject)
+        private static string? WriteUnsentEml(
+            List<(string Path, string FileName)> attachments,
+            string subject,
+            string htmlBody,
+            string plainBody,
+            string cc)
         {
             try
             {
@@ -142,47 +281,99 @@ namespace CastRightCatchInvManagement
                     "CastRightCatchInvManagement",
                     "PdfSend");
                 Directory.CreateDirectory(folder);
+                string stem = attachments.Count == 1
+                    ? Path.GetFileNameWithoutExtension(attachments[0].FileName)
+                    : "invoices";
                 string emlPath = Path.Combine(
                     folder,
-                    Path.GetFileNameWithoutExtension(fileName) + "-" + Guid.NewGuid().ToString("N")[..8] + ".eml");
-                string boundary = "----=_CRC_" + Guid.NewGuid().ToString("N");
-                byte[] pdf = File.ReadAllBytes(pdfPath);
-                string b64 = Convert.ToBase64String(pdf);
-                var wrapped = new System.Text.StringBuilder();
-                for (int i = 0; i < b64.Length; i += 76)
+                    stem + "-" + Guid.NewGuid().ToString("N")[..8] + ".eml");
+                string mixed = "----=_CRC_" + Guid.NewGuid().ToString("N");
+                string alt = "----=_CRC_ALT_" + Guid.NewGuid().ToString("N");
+                var eml = new System.Text.StringBuilder();
+                eml.Append("X-Unsent: 1\r\n");
+                eml.Append("MIME-Version: 1.0\r\n");
+                eml.Append("To: \r\n");
+                if (!string.IsNullOrWhiteSpace(cc))
+                    eml.Append("Cc: ").Append(cc.Trim()).Append("\r\n");
+                eml.Append("Subject: ").Append(EncodeHeader(subject)).Append("\r\n");
+                eml.Append("Content-Type: multipart/mixed; boundary=\"").Append(mixed).Append("\"\r\n");
+                eml.Append("\r\n");
+                eml.Append("--").Append(mixed).Append("\r\n");
+                if (!string.IsNullOrWhiteSpace(htmlBody))
                 {
-                    int n = Math.Min(76, b64.Length - i);
-                    wrapped.Append(b64.AsSpan(i, n));
-                    wrapped.Append("\r\n");
+                    eml.Append("Content-Type: multipart/alternative; boundary=\"").Append(alt).Append("\"\r\n");
+                    eml.Append("\r\n");
+                    eml.Append("--").Append(alt).Append("\r\n");
+                    eml.Append("Content-Type: text/plain; charset=utf-8\r\n");
+                    eml.Append("Content-Transfer-Encoding: 8bit\r\n");
+                    eml.Append("\r\n");
+                    eml.Append(plainBody.Replace("\r\n", "\n").Replace("\n", "\r\n"));
+                    if (!plainBody.EndsWith("\n"))
+                        eml.Append("\r\n");
+                    eml.Append("\r\n");
+                    eml.Append("--").Append(alt).Append("\r\n");
+                    eml.Append("Content-Type: text/html; charset=utf-8\r\n");
+                    eml.Append("Content-Transfer-Encoding: 8bit\r\n");
+                    eml.Append("\r\n");
+                    eml.Append(htmlBody.Replace("\r\n", "\n").Replace("\n", "\r\n"));
+                    if (!htmlBody.EndsWith("\n"))
+                        eml.Append("\r\n");
+                    eml.Append("--").Append(alt).Append("--\r\n");
+                }
+                else
+                {
+                    eml.Append("Content-Type: text/plain; charset=utf-8\r\n");
+                    eml.Append("Content-Transfer-Encoding: 8bit\r\n");
+                    eml.Append("\r\n");
+                    eml.Append("\r\n");
                 }
 
-                string headerSubject = subject.Replace("\r", " ").Replace("\n", " ");
-                string eml =
-                    "X-Unsent: 1\r\n" +
-                    "MIME-Version: 1.0\r\n" +
-                    "To: \r\n" +
-                    "Subject: " + headerSubject + "\r\n" +
-                    "Content-Type: multipart/mixed; boundary=\"" + boundary + "\"\r\n" +
-                    "\r\n" +
-                    "--" + boundary + "\r\n" +
-                    "Content-Type: text/plain; charset=utf-8\r\n" +
-                    "Content-Transfer-Encoding: 8bit\r\n" +
-                    "\r\n" +
-                    "\r\n" +
-                    "--" + boundary + "\r\n" +
-                    "Content-Type: application/pdf; name=\"" + fileName + "\"\r\n" +
-                    "Content-Transfer-Encoding: base64\r\n" +
-                    "Content-Disposition: attachment; filename=\"" + fileName + "\"\r\n" +
-                    "\r\n" +
-                    wrapped +
-                    "--" + boundary + "--\r\n";
-                File.WriteAllText(emlPath, eml, new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+                foreach (var item in attachments)
+                {
+                    eml.Append("--").Append(mixed).Append("\r\n");
+                    eml.Append("Content-Type: application/pdf; name=\"").Append(item.FileName).Append("\"\r\n");
+                    eml.Append("Content-Transfer-Encoding: base64\r\n");
+                    eml.Append("Content-Disposition: attachment; filename=\"").Append(item.FileName).Append("\"\r\n");
+                    eml.Append("\r\n");
+                    eml.Append(WrapBase64(File.ReadAllBytes(item.Path)));
+                }
+
+                eml.Append("--").Append(mixed).Append("--\r\n");
+                File.WriteAllText(emlPath, eml.ToString(), new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
                 return emlPath;
             }
             catch
             {
                 return null;
             }
+        }
+
+        /// <summary>ASCII subject as-is; non-ASCII as UTF-8 encoded-word so Outlook keeps the title.</summary>
+        private static string EncodeHeader(string text)
+        {
+            text = (text ?? "").Replace("\r", " ").Replace("\n", " ");
+            foreach (char c in text)
+            {
+                if (c < 32 || c > 126)
+                    return "=?utf-8?B?" + Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(text)) + "?=";
+            }
+
+            return text;
+        }
+
+        /// <summary>RFC 2045 base64 lines of 76 characters.</summary>
+        private static string WrapBase64(byte[] content)
+        {
+            string b64 = Convert.ToBase64String(content);
+            var wrapped = new System.Text.StringBuilder();
+            for (int i = 0; i < b64.Length; i += 76)
+            {
+                int n = Math.Min(76, b64.Length - i);
+                wrapped.Append(b64.AsSpan(i, n));
+                wrapped.Append("\r\n");
+            }
+
+            return wrapped.ToString();
         }
 
         /// <summary>Simple MAPI compose: subject and body are editable; Send is Outlook’s own Send.</summary>

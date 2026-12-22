@@ -148,7 +148,7 @@ namespace CastRightCatchInvManagement
         }
     }
 
-    /// <summary>Modal spinner while a long action (SMTP send) runs off the UI thread.</summary>
+    /// <summary>Modal spinner while a long action (Outlook open, SMTP send) runs off the UI thread.</summary>
     internal sealed class WaitForm : Form
     {
         /// <summary>Show a blocking spinner, run work on a worker thread, then return the result.</summary>

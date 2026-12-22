@@ -352,16 +352,23 @@ namespace CastRightCatchInvManagement
             public readonly string Text;
             public readonly Action<Dictionary<string, string>> Click;
             public readonly Func<Dictionary<string, string>, bool>? EnabledFor;
+            public readonly bool MultiSelectOnly;
 
             public RowAction(
                 string text,
                 Action<Dictionary<string, string>> click,
-                Func<Dictionary<string, string>, bool>? enabledFor = null)
+                Func<Dictionary<string, string>, bool>? enabledFor = null,
+                bool multiSelectOnly = false)
             {
                 Text = text;
                 Click = click;
                 EnabledFor = enabledFor;
+                MultiSelectOnly = multiSelectOnly;
             }
+
+            /// <summary>Menu item that appears only when more than one row is selected.</summary>
+            public static RowAction Many(string text, Action<Dictionary<string, string>> click) =>
+                new(text, click, enabledFor: null, multiSelectOnly: true);
 
             public static implicit operator RowAction(
                 (string Text, Action<Dictionary<string, string>> Click) pair) =>
@@ -380,15 +387,20 @@ namespace CastRightCatchInvManagement
             };
         }
 
-        /// <summary>Receive Payment chip, right-click Show PDF / Receive Payment, and double-click details.</summary>
+        /// <summary>Receive Payment chip, right-click Show PDF / Review PDFs / Receive Payment, and double-click details.</summary>
         internal static void BindInvoiceGridActions(DataGridView grid)
         {
+            // Shift-click a range and Ctrl-click extra rows; other tables stay single-select.
+            grid.MultiSelect = true;
+            grid.SelectionMode = DataGridViewSelectionMode.FullRowSelect;
+            BindInvoiceSameCompanySelect(grid);
             BindRowEdit(
                 grid,
                 onEdit: null,
                 "Invoice",
                 "Edit",
                 ("Show PDF", record => ShowInvoicePdf(grid.FindForm(), record)),
+                RowAction.Many("Review PDFs", _ => AttachInvoicePdfs(grid.FindForm(), grid)),
                 new RowAction(
                     "Receive Payment",
                     record => ReceivePaymentForm.ShowFor(grid.FindForm(), record),
@@ -412,12 +424,60 @@ namespace CastRightCatchInvManagement
             };
         }
 
+        /// <summary>
+        /// Shift-click and Ctrl-click keep only invoices for the same customer or vendor
+        /// as the row the selection started from.
+        /// </summary>
+        internal static void BindInvoiceSameCompanySelect(DataGridView grid)
+        {
+            string company = "";
+            bool pruning = false;
+            grid.CellMouseDown += (_, e) =>
+            {
+                if (e.Button != MouseButtons.Left || e.RowIndex < 0)
+                    return;
+                bool shift = (Control.ModifierKeys & Keys.Shift) == Keys.Shift;
+                bool ctrl = (Control.ModifierKeys & Keys.Control) == Keys.Control;
+                int source = e.RowIndex;
+                if (shift && grid.CurrentRow != null && grid.CurrentRow.Index >= 0)
+                    source = grid.CurrentRow.Index;
+                else if (ctrl && grid.SelectedRows.Count > 0)
+                    source = grid.SelectedRows[0].Index;
+                company = DataFiles.InvoiceCompanyKey(DataFiles.GridRowToRecord(grid, source));
+            };
+            grid.SelectionChanged += (_, _) =>
+            {
+                if (pruning || !grid.MultiSelect)
+                    return;
+                bool bulk = (Control.ModifierKeys & Keys.Shift) == Keys.Shift ||
+                            (Control.ModifierKeys & Keys.Control) == Keys.Control;
+                if (!bulk || company.Length <= 2)
+                    return;
+
+                pruning = true;
+                try
+                {
+                    foreach (DataGridViewRow row in grid.Rows)
+                    {
+                        if (!row.Selected || row.Index < 0)
+                            continue;
+                        var record = DataFiles.GridRowToRecord(grid, row.Index);
+                        if (!DataFiles.InvoiceCompanyKey(record)
+                            .Equals(company, StringComparison.OrdinalIgnoreCase))
+                            row.Selected = false;
+                    }
+                }
+                finally
+                {
+                    pruning = false;
+                }
+            };
+        }
+
         /// <summary>Open the stored invoice PDF, or rebuild it from the invoice row if it is missing.</summary>
         internal static void ShowInvoicePdf(IWin32Window? owner, Dictionary<string, string> record)
         {
             string invoiceNumber = DataFiles.GetRecord(record, "Invoice #").Trim();
-            // Received vendor invoices keep the stored file. Issued CRC invoices redraw so the lockup is current.
-            bool refresh = !DataFiles.IsReceivedInvoice(record);
             Form? host = owner as Form ?? (owner as Control)?.FindForm();
             DataFiles.ShowPdf(
                 DataFiles.PdfKindInvoice,
@@ -441,8 +501,44 @@ namespace CastRightCatchInvManagement
 
                         ToastAlert.Success(host, "Invoice " + invoiceNumber + " PDF was created.");
                     });
-                },
-                refresh: refresh);
+                });
+        }
+
+        /// <summary>Open a review window for the selected invoices, then email after Accept.</summary>
+        internal static void AttachInvoicePdfs(IWin32Window? owner, DataGridView grid)
+        {
+            var records = SelectedInvoiceRecords(grid);
+            Control host = owner as Control ?? grid;
+            if (records.Count == 0)
+            {
+                ToastAlert.Error(host, "Select one or more invoices.");
+                return;
+            }
+
+            InvoicePdfReviewForm.ShowFor(owner, records);
+        }
+
+        /// <summary>Selected invoice rows in display order, one record per invoice number.</summary>
+        private static List<Dictionary<string, string>> SelectedInvoiceRecords(DataGridView grid)
+        {
+            var list = new List<Dictionary<string, string>>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var rows = new List<DataGridViewRow>();
+            foreach (DataGridViewRow row in grid.SelectedRows)
+                rows.Add(row);
+            rows.Sort((a, b) => a.Index.CompareTo(b.Index));
+            foreach (var row in rows)
+            {
+                if (row.Index < 0)
+                    continue;
+                var record = DataFiles.GridRowToRecord(grid, row.Index);
+                string number = DataFiles.GetRecord(record, "Invoice #").Trim();
+                if (number.Length == 0 || !seen.Add(number))
+                    continue;
+                list.Add(record);
+            }
+
+            return list;
         }
 
         /// <summary>Click the gold Receive Payment chip to open the bank-line matcher.</summary>
@@ -489,8 +585,12 @@ namespace CastRightCatchInvManagement
                 if (e.Button != MouseButtons.Right || e.RowIndex < 0)
                     return;
 
-                grid.ClearSelection();
-                grid.Rows[e.RowIndex].Selected = true;
+                // Keep a Shift/Ctrl selection when the click is already inside it.
+                if (!grid.Rows[e.RowIndex].Selected)
+                {
+                    grid.ClearSelection();
+                    grid.Rows[e.RowIndex].Selected = true;
+                }
                 try
                 {
                     int col = e.ColumnIndex;
@@ -500,9 +600,24 @@ namespace CastRightCatchInvManagement
                         var first = grid.Columns.GetFirstColumn(DataGridViewElementStates.Visible);
                         col = first?.Index ?? 0;
                     }
+                    var keep = new List<int>();
+                    if (grid.MultiSelect)
+                    {
+                        foreach (DataGridViewRow selected in grid.SelectedRows)
+                            keep.Add(selected.Index);
+                    }
                     // CurrentCell is required for some grid edit paths (copy / delete).
                     if (col < grid.Columns.Count)
                         grid.CurrentCell = grid.Rows[e.RowIndex].Cells[col];
+                    // Setting CurrentCell would otherwise drop a Shift/Ctrl selection to one row.
+                    if (keep.Count > 1)
+                    {
+                        foreach (int index in keep)
+                        {
+                            if (index >= 0 && index < grid.Rows.Count)
+                                grid.Rows[index].Selected = true;
+                        }
+                    }
                 }
                 catch
                 {
@@ -515,9 +630,32 @@ namespace CastRightCatchInvManagement
                 var menu = new ContextMenuStrip();
                 int copyRow = e.RowIndex;
                 int copyCol = e.ColumnIndex;
+                int selectedCount = 0;
+                foreach (DataGridViewRow selected in grid.SelectedRows)
+                    selectedCount++;
+                bool many = grid.MultiSelect && selectedCount > 1;
+                if (many)
+                {
+                    foreach (var extra in extras)
+                    {
+                        if (!extra.MultiSelectOnly)
+                            continue;
+                        var item = extra;
+                        menu.Items.Add(item.Text, null, (_, _) => item.Click(record));
+                    }
+
+                    if (menu.Items.Count == 0)
+                        return;
+                    RowContextMenuShown = true;
+                    menu.Show(grid, grid.PointToClient(Control.MousePosition));
+                    return;
+                }
+
                 menu.Items.Add("Copy", null, (_, _) => CopyCell(grid, copyRow, copyCol));
                 foreach (var extra in extras)
                 {
+                    if (extra.MultiSelectOnly)
+                        continue;
                     var item = extra;
                     var menuItem = menu.Items.Add(item.Text, null, (_, _) => item.Click(record));
                     // EnabledFor is set when this action is only valid on some rows (Receive Payment needs invoices+banking access, including paid).

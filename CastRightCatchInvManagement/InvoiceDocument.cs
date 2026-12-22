@@ -64,29 +64,30 @@ namespace CastRightCatchInvManagement
             y += 10;
             g.Fill(36, y, 540, 16, Theme.Navy);
             g.Text(42, y + 11, "INVOICE #", 6.5f, true, Theme.Cream);
-            g.Text(150, y + 11, "DATE", 6.5f, true, Theme.Cream);
-            g.Text(250, y + 11, received ? "PO #" : "SO #", 6.5f, true, Theme.Cream);
+            g.Text(150, y + 11, "SHIP DATE", 6.5f, true, Theme.Cream);
             g.Text(360, y + 11, "TERMS", 6.5f, true, Theme.Cream);
-            g.Text(470, y + 11, "SHIP DATE", 6.5f, true, Theme.Cream);
+            g.Text(470, y + 11, "DUE DATE", 6.5f, true, Theme.Cream);
 
             y += 16;
             g.Rect(36, y, 540, 18);
+            DateTime dueDate = DataFiles.DueDateFromTerms(draft.ShipDate, defaultTerms);
             g.Text(42, y + 13, draft.InvoiceNumber, 8, false, Theme.Ink);
-            g.Text(150, y + 13, draft.InvoiceDate.ToString("MM/dd/yyyy"), 8, false, Theme.Ink);
-            g.Text(250, y + 13, orderNo, 8, false, Theme.Ink);
+            g.Text(150, y + 13, draft.ShipDate.ToString("MM/dd/yyyy"), 8, false, Theme.Ink);
             g.Text(360, y + 13, defaultTerms, 8, false, Theme.Ink);
-            g.Text(470, y + 13, draft.ShipDate.ToString("MM/dd/yyyy"), 8, false, Theme.Ink);
+            g.Text(470, y + 13, dueDate.ToString("MM/dd/yyyy"), 8, false, Theme.Ink);
 
             y += 18;
             y += 10;
             g.Fill(36, y, 540, 16, Theme.Navy);
-            g.Text(42, y + 11, "SHIP VIA", 6.5f, true, Theme.Cream);
-            g.Text(250, y + 11, received ? "CONTACT" : "SALES REP", 6.5f, true, Theme.Cream);
+            g.Text(42, y + 11, received ? "CONTACT" : "SALES REP", 6.5f, true, Theme.Cream);
+            g.Text(250, y + 11, "CUSTOMER PO #", 6.5f, true, Theme.Cream);
+            g.Text(470, y + 11, received ? "PO #" : "SO #", 6.5f, true, Theme.Cream);
 
             y += 16;
             g.Rect(36, y, 540, 18);
-            g.Text(42, y + 13, draft.ShipVia, 8, false, Theme.Ink);
-            g.Text(250, y + 13, draft.SalesRep, 8, false, Theme.Ink);
+            g.Text(42, y + 13, PdfItemText.Clip(draft.SalesRep, 28), 8, false, Theme.Ink);
+            g.Text(250, y + 13, PdfItemText.Clip(received ? "" : draft.PoNumber, 28), 8, false, Theme.Ink);
+            g.Text(470, y + 13, PdfItemText.Clip(orderNo, 16), 8, false, Theme.Ink);
 
             y += 18;
             y += 12;
@@ -144,6 +145,9 @@ namespace CastRightCatchInvManagement
             g.TextRight(528, ty + 59, "INVOICE TOTAL", 8, true, Theme.Cream);
             g.TextRight(572, ty + 59, FormatMoney(draft.InvoiceTotal), 8, true, Theme.Cream);
 
+            if (!received)
+                DrawRemittance(g, ty, draft.InvoiceNumber);
+
             // Footer wording depends on whether we issued or received the invoice.
             if (received)
             {
@@ -160,6 +164,80 @@ namespace CastRightCatchInvManagement
             }
 
             return g;
+        }
+
+        /// <summary>
+        /// Wire Preferred block from Admin remittance settings. Blank settings print nothing.
+        /// </summary>
+        private static void DrawRemittance(PdfDraw g, float y, string invoiceNumber)
+        {
+            string bank = (AppState.InvoiceBankName ?? "").Trim();
+            string wireRt = (AppState.InvoiceWireRouting ?? "").Trim();
+            string wireAc = (AppState.InvoiceWireAccount ?? "").Trim();
+            string achRt = (AppState.InvoiceAchRouting ?? "").Trim();
+            string achAc = (AppState.InvoiceAchAccount ?? "").Trim();
+            string remit = (AppState.CompanyEmail ?? "").Trim();
+            bool wire = wireRt.Length > 0 || wireAc.Length > 0;
+            bool ach = achRt.Length > 0 || achAc.Length > 0;
+            if (bank.Length == 0 && !wire && !ach)
+                return;
+
+            g.Text(36, y + 12, "Wire Preferred", 9, true, Theme.Navy);
+            y += 16;
+            if (bank.Length > 0)
+            {
+                g.Text(36, y + 12, PdfItemText.Clip(bank, 40), 9, true, Theme.Ink);
+                y += 14;
+            }
+
+            float left = 36;
+            float right = 200;
+            if (wire)
+            {
+                g.Text(left, y + 12, "WIRE", 7, true, Theme.Navy);
+                if (ach)
+                    g.Text(right, y + 12, "ACH", 7, true, Theme.Navy);
+                y += 12;
+                if (wireRt.Length > 0)
+                    g.Text(left, y + 12, PdfItemText.Clip(wireRt, 22), 8, false, Theme.Ink);
+                if (ach && achRt.Length > 0)
+                    g.Text(right, y + 12, PdfItemText.Clip(achRt, 22), 8, false, Theme.Ink);
+                if (wireRt.Length > 0 || (ach && achRt.Length > 0))
+                    y += 12;
+                if (wireAc.Length > 0)
+                    g.Text(left, y + 12, PdfItemText.Clip(wireAc, 22), 8, false, Theme.Ink);
+                if (ach && achAc.Length > 0)
+                    g.Text(right, y + 12, PdfItemText.Clip(achAc, 22), 8, false, Theme.Ink);
+                if (wireAc.Length > 0 || (ach && achAc.Length > 0))
+                    y += 14;
+            }
+            else if (ach)
+            {
+                g.Text(left, y + 12, "ACH", 7, true, Theme.Navy);
+                y += 12;
+                if (achRt.Length > 0)
+                {
+                    g.Text(left, y + 12, PdfItemText.Clip(achRt, 22), 8, false, Theme.Ink);
+                    y += 12;
+                }
+                if (achAc.Length > 0)
+                {
+                    g.Text(left, y + 12, PdfItemText.Clip(achAc, 22), 8, false, Theme.Ink);
+                    y += 14;
+                }
+            }
+
+            string number = (invoiceNumber ?? "").Trim();
+            g.Text(
+                36,
+                y + 12,
+                number.Length > 0 ? "Ref: Invoice " + number : "Ref: Invoice",
+                7.5f,
+                false,
+                Theme.Ink);
+            y += 12;
+            if (remit.Length > 0)
+                g.Text(36, y + 12, "Remit: " + PdfItemText.Clip(remit, 36), 7.5f, false, Theme.Ink);
         }
 
         /// <summary>One discount/freight/tax row; zero amounts stay blank instead of printing 0.00.</summary>
